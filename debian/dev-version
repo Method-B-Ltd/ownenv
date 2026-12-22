@@ -3,26 +3,36 @@
 #
 #   debian/dev-version REPO COMMIT TREE_CHANGELOG
 #
-# Only while the changelog's distribution is UNRELEASED. Every development
-# build then gets a version that sorts above the last one and below the release
-# it leads up to -- 0.1.0~git20261222120000.abcdef0 < 0.1.0 -- so installing a
-# rebuild is always an upgrade, and code is never silently left stale because
-# two builds shared a version.
+# - When the changelog's distribution is UNRELEASED, stamps `<base>~git<ts>.<sha>`,
+#   which sorts below `<base>` (leading up to that release).
+# - When `<base>` is already released and tagged `v<base>` on a different commit,
+#   stamps `<base>+git<ts>.<sha>`, which sorts above `<base>` and below the next
+#   release, so local builds after a tag upgrade cleanly without touching the
+#   changelog.
+# - When building the tagged release commit itself (or an untagged release), leaves
+#   the version untouched.
 #
 # Stamped with the commit's own time, so rebuilding a commit gives the same
-# version. The tree being built is that commit exactly (see build-deb), so there
-# is no uncommitted state for the version to describe.
+# version.
 set -eu
 repo=$1 commit=$2 changelog=$3
 
-[ "$(dpkg-parsechangelog -l "$changelog" -S Distribution)" = UNRELEASED ] || exit 0
-
 base=$(dpkg-parsechangelog -l "$changelog" -S Version)
+dist=$(dpkg-parsechangelog -l "$changelog" -S Distribution)
+if [ "$dist" = UNRELEASED ]; then
+    sep='~'
+elif tagged=$(git -C "$repo" rev-parse -q --verify "refs/tags/v$base^{commit}" 2>/dev/null) \
+     && [ "$tagged" != "$commit" ]; then
+    sep='+'
+else
+    exit 0
+fi
+
 source=$(dpkg-parsechangelog -l "$changelog" -S Source)
 maintainer=$(dpkg-parsechangelog -l "$changelog" -S Maintainer)
 sha=$(git -C "$repo" rev-parse --short=7 "$commit")
 stamp=$(TZ=UTC git -C "$repo" log -1 --format=%cd --date=format-local:%Y%m%d%H%M%S "$commit")
-version=$base~git$stamp.$sha
+version=${base}${sep}git${stamp}.${sha}
 
 {
     printf '%s (%s) UNRELEASED; urgency=medium\n\n' "$source" "$version"

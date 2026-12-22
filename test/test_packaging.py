@@ -283,3 +283,45 @@ def test_ownenv_package_declares_image_and_seed_runtime_dependencies():
     depends = stanza[stanza.index("Depends:"):stanza.index("Description:")]
     for dep in ("dosfstools", "mtools", "qemu-utils"):
         assert f"\n {dep}," in depends, f"Package: ownenv missing Depends entry for {dep}"
+
+
+def test_dev_version_stamps_unreleased_and_post_tag_commits(tmp_path):
+    """dev-version uses ~git before release, exact version on the tag, +git after."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git = lambda *a: subprocess.check_output(["git", "-C", str(repo), *a], text=True).strip()  # noqa: E731
+    git("init", "-q")
+    git("config", "user.email", "test@example.com")
+    git("config", "user.name", "Test")
+    (repo / "f").write_text("1\n")
+    git("add", "f")
+    git("commit", "-q", "-m", "v0.1.0")
+    c_rel = git("rev-parse", "HEAD")
+    git("tag", "v0.1.0")
+
+    (repo / "f").write_text("2\n")
+    git("commit", "-q", "-am", "post")
+    c_post = git("rev-parse", "HEAD")
+
+    dev_version = DEBIAN / "dev-version"
+
+    def run(commit, dist):
+        cl = tmp_path / f"cl-{commit[:7]}-{dist}"
+        cl.write_text(
+            f"ownenv (0.1.0) {dist}; urgency=medium\n\n"
+            f"  * Test.\n\n"
+            f" -- Test <test@example.com>  Tue, 22 Dec 2026 12:00:00 +0000\n"
+        )
+        subprocess.run([str(dev_version), str(repo), commit, str(cl)], check=True)
+        return subprocess.check_output(
+            ["dpkg-parsechangelog", "-l", str(cl), "-S", "Version"], text=True,
+        ).strip()
+
+    v_pre = run(c_rel, "UNRELEASED")
+    v_rel = run(c_rel, "resolute")
+    v_post = run(c_post, "resolute")
+    assert v_pre.startswith("0.1.0~git")
+    assert v_rel == "0.1.0"
+    assert v_post.startswith("0.1.0+git")
+    for lo, hi in ((v_pre, v_rel), (v_rel, v_post), (v_post, "0.1.1~git0")):
+        assert subprocess.run(["dpkg", "--compare-versions", lo, "lt", hi]).returncode == 0
