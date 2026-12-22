@@ -45,6 +45,7 @@ scope = "per-project"
 shared_host = "gemini-shared"
 sync_files = [
     "antigravity-unified-session",
+    "antigravity-cli/antigravity-oauth-token-unified-session",
     "antigravity-cli/antigravity-oauth-token-unified",
     "antigravity-cli/antigravity-oauth-token",
     "antigravity-cli/settings.json",
