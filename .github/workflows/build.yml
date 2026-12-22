@@ -34,13 +34,17 @@ jobs:
     runs-on: ubuntu-latest
     container: ubuntu:26.04
     steps:
+      - name: Install git
+        run: |
+          apt-get update -q
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
+            git ca-certificates
       - uses: actions/checkout@v4
       - name: Install build dependencies
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          apt-get update -q
           DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
-            git curl ca-certificates dpkg-dev build-essential
+            curl dpkg-dev build-essential
           deps=$(sed -n '/^Build-Depends:/,/^[A-Z]/p' debian/control \
             | sed '1s/^Build-Depends://; /^[A-Z]/d; /^#/d' \
             | tr -d '\n' | sed 's/,\s*$//')
@@ -48,7 +52,7 @@ jobs:
       - name: Cache Cargo registry
         uses: actions/cache@v4
         with:
-          path: /root/.cargo/registry
+          path: ~/.cargo/registry
           key: cargo-${{ hashFiles('guest/Cargo.lock', 'virtiofsd/patches/UPSTREAM_COMMIT', 'cloud-hypervisor/patches/UPSTREAM_COMMIT') }}
           restore-keys: cargo-
       - name: Build ownenv packages
@@ -64,13 +68,17 @@ jobs:
     runs-on: ubuntu-latest
     container: ubuntu:26.04
     steps:
+      - name: Install git
+        run: |
+          apt-get update -q
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
+            git ca-certificates
       - uses: actions/checkout@v4
       - name: Install build dependencies
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          apt-get update -q
           DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
-            git curl ca-certificates dpkg-dev build-essential
+            curl dpkg-dev build-essential
           deps=$(sed -n '/^Build-Depends:/,/^[A-Z]/p' mitmproxy/debian/control \
             | sed '1s/^Build-Depends://; /^[A-Z]/d; /^#/d' \
             | tr -d '\n' | sed 's/,\s*$//')
