@@ -1,0 +1,135 @@
+name: Build and test
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install test dependencies
+        run: |
+          apt-get update -q
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
+            python3 python3-pytest qemu-utils gcc libc6-dev systemd
+      - name: Run unit tests
+        run: |
+          # Run unprivileged: several unit tests verify non-root UID checks and helper overrides.
+          test_user=$(id -u ubuntu >/dev/null 2>&1 && echo ubuntu || echo nobody)
+          runuser -u "$test_user" -- env HOME=/tmp PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src \
+            pytest -q -p no:cacheprovider
+
+  build-ownenv:
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          apt-get update -q
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
+            git curl ca-certificates dpkg-dev build-essential
+          deps=$(sed -n '/^Build-Depends:/,/^[A-Z]/p' debian/control \
+            | sed '1s/^Build-Depends://; /^[A-Z]/d; /^#/d' \
+            | tr -d '\n' | sed 's/,\s*$//')
+          DEBIAN_FRONTEND=noninteractive apt-get satisfy -y -q --no-install-recommends "$deps"
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: /root/.cargo/registry
+          key: cargo-${{ hashFiles('guest/Cargo.lock', 'virtiofsd/patches/UPSTREAM_COMMIT', 'cloud-hypervisor/patches/UPSTREAM_COMMIT') }}
+          restore-keys: cargo-
+      - name: Build ownenv packages
+        run: ./debian/build-deb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: debs-ownenv
+          path: dist/*.deb
+          if-no-files-found: error
+
+  build-mitmproxy:
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          apt-get update -q
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
+            git curl ca-certificates dpkg-dev build-essential
+          deps=$(sed -n '/^Build-Depends:/,/^[A-Z]/p' mitmproxy/debian/control \
+            | sed '1s/^Build-Depends://; /^[A-Z]/d; /^#/d' \
+            | tr -d '\n' | sed 's/,\s*$//')
+          DEBIAN_FRONTEND=noninteractive apt-get satisfy -y -q --no-install-recommends "$deps"
+      - name: Build ownenv-mitmproxy package
+        run: ./mitmproxy/build-deb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: debs-mitmproxy
+          path: dist/*.deb
+          if-no-files-found: error
+
+  verify:
+    needs: [build-ownenv, build-mitmproxy]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: debs-ownenv
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: debs-mitmproxy
+          path: dist
+      - name: Smoke-test installing built packages
+        run: |
+          apt-get update -q
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -q ./dist/*.deb
+          ownenv --help >/dev/null
+          /usr/lib/ownenv/mitmdump --version
+      - name: Generate checksums
+        run: |
+          (cd dist && sha256sum -- *.deb > SHA256SUMS)
+          cat dist/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ownenv-debs
+          path: |
+            dist/*.deb
+            dist/SHA256SUMS
+          if-no-files-found: error
+
+  release:
+    needs: [test, verify]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ownenv-debs
+          path: dist
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/*.deb dist/SHA256SUMS \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes
