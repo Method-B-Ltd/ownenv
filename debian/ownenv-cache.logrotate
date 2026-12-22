@@ -1,0 +1,24 @@
+/var/log/ownenv-cache/*.log {
+	daily
+	rotate 7
+	compress
+	delaycompress
+	missingok
+	notifempty
+	# The directory is Squid's own (LogsDirectory=, 0750 ownenv-cache).
+	su ownenv-cache ownenv-cache
+	create 0640 ownenv-cache ownenv-cache
+	sharedscripts
+	# `squid -k rotate`, by signal: Squid reopens its logs (logfile_rotate 0).
+	# Run as root: logrotate switches back from `su` before its scripts
+	# (logrotate 3.22: "switching euid from 982 to 0"; measured, also under
+	# logrotate.service's sandbox). A stopped cache has nothing to reopen.
+	# Otherwise a failure is not hidden: logrotate reports the script's error
+	# in the journal. Silenced, it would leave Squid writing to the renamed
+	# file -- deleted at the next compression, so the disk fills invisibly.
+	postrotate
+		if systemctl is-active --quiet ownenv-cache.service; then
+			systemctl kill --signal=USR1 --kill-whom=main ownenv-cache.service
+		fi
+	endscript
+}

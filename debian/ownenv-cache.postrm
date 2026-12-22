@@ -1,0 +1,54 @@
+#!/bin/sh
+set -e
+
+# Whether this package's kernel state -- the AppArmor profile, the nft table --
+# is this system's to change (KIND: apparmor or nft): a booted systemd, and
+# not a chroot or an image build, whose kernel is the host's -- loading,
+# replacing or deleting there would act on the host's own ownenv-cache. In a
+# container only nft is: its network namespace is its own, but a profile
+# loaded from a privileged container lands in the host's policy. The same
+# copy is in the postinst and the postrm (a test keeps them identical).
+# ROOT (tests) prefixes the paths it reads; the chroot check is the real one.
+ownenv_live_kernel() {
+    lk_root=${1:-}
+    lk_kind=${2:-nft}
+    [ -d "$lk_root/run/systemd/system" ] || return 1
+    if [ -z "$lk_root" ] && command -v systemd-detect-virt >/dev/null 2>&1 &&
+            systemd-detect-virt --quiet --chroot; then
+        return 1
+    fi
+    if [ "$lk_kind" = apparmor ] && [ -e "$lk_root/run/systemd/container" ]; then
+        return 1
+    fi
+    return 0
+}
+
+if [ "$1" = remove ]; then
+    # After debhelper's prerm has stopped the unit and its guard.
+    # Only on the running system: from a chroot it would be the host's table.
+    if command -v nft >/dev/null 2>&1 && ownenv_live_kernel "" nft; then
+        nft delete table inet ownenv_cache >/dev/null 2>&1 || true
+    fi
+    # The profile's link points into this package: unload it and remove the
+    # link, so none is left dangling for apparmor.service to trip over at
+    # boot. Unloaded by name (the file is gone by now), and only on the
+    # running system. An admin's own file there is theirs, and is left.
+    if command -v apparmor_parser >/dev/null 2>&1 && ownenv_live_kernel "" apparmor; then
+        printf 'profile ownenv-cache {}\n' | apparmor_parser -R >/dev/null 2>&1 || true
+    fi
+    if [ -L /etc/apparmor.d/ownenv-cache ]; then
+        rm -f /etc/apparmor.d/ownenv-cache
+    fi
+fi
+if [ "$1" = purge ]; then
+    # An admin's `apparmor off` is configuration: kept until purge.
+    if [ -L /etc/apparmor.d/disable/ownenv-cache ]; then
+        rm -f /etc/apparmor.d/disable/ownenv-cache
+    fi
+    # The store, its logs, and the client tokens: all regenerable.
+    rm -rf /var/cache/ownenv-cache /var/log/ownenv-cache /var/lib/ownenv-cache
+    rmdir /etc/ownenv-cache/conf.d /etc/ownenv-cache 2>/dev/null || true
+fi
+
+#DEBHELPER#
+exit 0

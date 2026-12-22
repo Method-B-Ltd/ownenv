@@ -1,0 +1,23 @@
+#!/usr/bin/env python3
+"""Write the session units for the package, using ownenv's own renderer.
+
+    debian/render-units <bin-path> <out-dir>
+
+A script and not inline python in debian/rules: the templates must be rendered
+by `ownenv.setup.render_units` so the deb and a source install cannot drift (a
+placeholder added to the template once broke the build here with a KeyError),
+and quoting a multi-line python -c through make and sh is its own source of
+breakage -- the first attempt died with "Unterminated quoted string".
+"""
+import sys
+from pathlib import Path
+
+from ownenv.setup import render_units
+
+if len(sys.argv) != 3:
+    sys.exit(__doc__)
+bin_path, out_dir = sys.argv[1], Path(sys.argv[2])
+out_dir.mkdir(parents=True, exist_ok=True)
+for name, text in render_units(bin_path).items():
+    (out_dir / name).write_text(text)
+    print(f"render-units: {out_dir / name}")

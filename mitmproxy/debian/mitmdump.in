@@ -1,0 +1,13 @@
+#!/usr/bin/python3 -I
+"""mitmdump, from ownenv-mitmproxy's private copy of mitmproxy.
+
+-I keeps the user's environment and site directory out. The bundled packages
+go first on the path; everything else mitmproxy imports is the distribution's.
+"""
+import sys
+
+sys.path.insert(0, "/usr/lib/ownenv-mitmproxy/site")
+
+from mitmproxy.tools.main import mitmdump
+
+sys.exit(mitmdump())

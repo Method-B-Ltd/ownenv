@@ -1,0 +1,498 @@
+#!/usr/bin/python3 -I
+"""Root helper for `ownenv-proxy@<user>.service`.
+
+  prepare USER      generate USER's nginx config and add their uid nftables route
+  reload USER PID   re-run prepare and verify nginx spawns new workers on SIGHUP
+  release USER      remove USER's uid route
+  guard             restore the nftables table if flushed; stop all instances on failure
+
+Standalone (imports nothing from ownenv) because it runs as root. User project
+files are read in a child process dropped to USER's uid/gid and validated here.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import pwd
+import re
+import signal
+import socket
+import subprocess
+import sys
+import time
+import tomllib
+from pathlib import Path
+
+CONFIG = Path("/etc/ownenv/proxy.toml")
+CERT_DIR = Path("/etc/ownenv/proxy/certs")
+RUN = Path("/run/ownenv-proxy")
+CONF = Path("/run/ownenv-proxy-conf")
+TABLE = "ownenv_proxy"
+SERVED_PORTS = "{ 443 }"
+NGINX_PORTS = "{ 80, 443 }"
+
+# Kept in sync with ownenv.config (verified by test/test_proxy_helper.py).
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}\Z")
+HOSTNAME_RE = re.compile(
+    r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
+    r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z"
+)
+CERT_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
+
+MAX_PROJECT_FILE = 64 << 10
+MAX_PROJECT_FILES = 256
+MAX_PROJECTS_JSON = 4 << 20
+
+
+def credentials(username: str) -> Path:
+    return Path(f"/run/credentials/ownenv-proxy@{username}.service")
+
+
+def note(msg: str) -> None:
+    print(f"ownenv-proxy: {msg}", file=sys.stderr)
+
+
+class Refused(Exception):
+    """Configuration or runtime error preventing proxy startup."""
+
+
+def back_end(uid: int) -> str:
+    """Derive a user's unique loopback backend address in 127.2.0.0+."""
+    if not 0 < uid < (254 - 2) << 16:
+        raise Refused(f"uid {uid} has no back-end address")
+    return f"127.{2 + (uid >> 16)}.{(uid >> 8) & 255}.{uid & 255}"
+
+
+def port_free(addr: str, port: int, uid: int) -> bool:
+    """Check whether UID's nginx can bind ADDR:PORT (or already holds it)."""
+    want = f"{socket.inet_aton(addr)[::-1].hex().upper()}:{port:04X}"
+    try:
+        lines = Path("/proc/net/tcp").read_text().splitlines()[1:]
+    except OSError:
+        lines = []
+    for f in (l.split() for l in lines):
+        if f[1] == want and f[3] == "0A":
+            if int(f[7]) != uid:
+                raise Refused(
+                    f"{addr}:{port} is held by uid {f[7]}, not this user; "
+                    f"refusing to route this user's traffic to it"
+                )
+            return True
+    with socket.socket() as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind((addr, port))
+        except OSError:
+            return False
+    return True
+
+
+def http2_directive() -> tuple[str, str]:
+    out = subprocess.run(["nginx", "-v"], capture_output=True, text=True).stderr
+    m = re.search(r"nginx/(\d+)\.(\d+)\.(\d+)", out)
+    if m and tuple(map(int, m.groups())) >= (1, 25, 1):
+        return "", "        http2 on;\n"
+    return " http2", ""
+
+
+def _cert_matches(host: str, pattern: str) -> bool:
+    if pattern.startswith("*."):
+        head, _, rest = host.partition(".")
+        return bool(head) and rest == pattern[2:]
+    return host == pattern
+
+
+def load_admin() -> tuple[str, list[dict]]:
+    try:
+        raw = tomllib.loads(CONFIG.read_text())
+    except FileNotFoundError:
+        raise Refused(f"{CONFIG} does not exist; see share/proxy/README.md") from None
+    except (OSError, ValueError) as exc:
+        raise Refused(f"{CONFIG}: {exc}") from None
+    if not isinstance(raw.get("certificate", []), list):
+        raise Refused(f"{CONFIG}: `certificate` must be a list of [[certificate]] tables")
+    front = str(raw.get("front", "127.1.0.1"))
+    if not re.fullmatch(r"127\.1\.\d{1,3}\.\d{1,3}", front):
+        raise Refused(f"{CONFIG}: front = {front!r} must be in 127.1.0.0/16")
+    certs = []
+    for i, c in enumerate(raw.get("certificate", [])):
+        if not isinstance(c, dict) or not isinstance(c.get("names", []), list):
+            raise Refused(f"{CONFIG}: certificate {i + 1} is not a table with a `names` list")
+        names = [str(n).lower() for n in c.get("names", [])]
+        files = (str(c.get("cert", "")), str(c.get("key", "")))
+        if not names or not all(CERT_FILE_RE.match(f) for f in files):
+            raise Refused(
+                f"{CONFIG}: certificate {i + 1} needs `names`, and `cert`/`key` as "
+                f"plain file names inside {CERT_DIR}"
+            )
+        certs.append({"names": names, "cert": files[0], "key": files[1]})
+    return front, certs
+
+
+def read_projects_as_user() -> None:
+    """Subcommand invoked as the unprivileged user to read project and live session files."""
+    base = Path(os.environ.get("HOME", "/nonexistent")) / ".config/ownenv/projects"
+    out = {}
+    for f in sorted(base.glob("*.toml"))[:MAX_PROJECT_FILES]:
+        try:
+            if f.stat().st_size > MAX_PROJECT_FILE:
+                continue
+            raw = tomllib.loads(f.read_text())
+        except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError):
+            continue
+        out[f.stem] = {"expose": raw.get("expose", []), "hostnames": raw.get("hostnames", {})}
+    live = {}
+    run = Path(f"/run/user/{os.getuid()}/ownenv")
+    for f in sorted(run.glob("*/session.json"))[:MAX_PROJECT_FILES]:
+        try:
+            if f.stat().st_size <= MAX_PROJECT_FILE:
+                live[f.parent.name] = list(json.loads(f.read_text()).get("hostnames", {}))
+        except (OSError, ValueError, AttributeError):
+            continue
+    json.dump({"projects": out, "live": live}, sys.stdout)
+
+
+def user_projects(user: pwd.struct_passwd) -> tuple[dict, dict]:
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-I", os.path.abspath(__file__), "read-projects"],
+            user=user.pw_uid, group=user.pw_gid, extra_groups=[],
+            env={"HOME": user.pw_dir, "PATH": "/usr/bin:/bin"},
+            cwd="/", capture_output=True, timeout=30,
+        )
+    except subprocess.TimeoutExpired:
+        raise Refused(f"reading {user.pw_name}'s projects took over 30s") from None
+    if proc.returncode != 0 or len(proc.stdout) > MAX_PROJECTS_JSON:
+        raise Refused(
+            f"could not read {user.pw_name}'s projects: "
+            f"{proc.stderr.decode(errors='replace').strip()[-300:]}"
+        )
+    try:
+        data = json.loads(proc.stdout)
+    except ValueError:
+        raise Refused(f"unreadable project list for {user.pw_name}") from None
+    if not isinstance(data, dict) or not isinstance(data.get("projects"), dict):
+        return {}, {}
+    live = data.get("live") if isinstance(data.get("live"), dict) else {}
+    return data["projects"], live
+
+
+def routes(user: pwd.struct_passwd, projects: dict, live: dict, certs: list[dict]) -> list[dict]:
+    claims: dict[str, int] = {}
+    for spec in projects.values():
+        if isinstance(spec, dict) and isinstance(spec.get("hostnames"), dict):
+            for host in spec["hostnames"]:
+                claims[host] = claims.get(host, 0) + 1
+    out = []
+    for name, spec in sorted(projects.items()):
+        if not isinstance(name, str) or not NAME_RE.match(name) or not isinstance(spec, dict):
+            continue
+        expose, hostnames = spec.get("expose"), spec.get("hostnames")
+        if not isinstance(expose, list) or not isinstance(hostnames, dict):
+            continue
+        ports = {p for p in expose if type(p) is int and 1 <= p <= 65535}
+        for host, port in sorted(hostnames.items()):
+            if (not isinstance(host, str) or not HOSTNAME_RE.match(host)
+                    or type(port) is not int or port not in ports):
+                note(f"{name}: skipping {host!r} -> {port!r} (ownenv status explains why)")
+                continue
+            if claims.get(host, 0) > 1:
+                note(f"{name}: {host} is claimed by more than one project; served for none")
+                continue
+            elsewhere = [
+                p for p, names in live.items()
+                if p != name and isinstance(names, list) and host in names
+            ]
+            if elsewhere:
+                note(
+                    f"{name}: {host} is still passed through by the running session of "
+                    f"{elsewhere[0]}; not served until that session stops"
+                )
+                continue
+            cert = next((c for c in certs if any(_cert_matches(host, n) for n in c["names"])), None)
+            if cert is None:
+                note(f"{name}: no certificate in {CONFIG} covers {host}; not served")
+                continue
+            out.append({
+                "host": host, "project": name, "port": port, "cert": cert,
+                "socket": f"/run/user/{user.pw_uid}/ownenv/{name}/expose/{port}.sock",
+            })
+    return out
+
+
+def nginx_conf(user: pwd.struct_passwd, addr: str, served: list[dict]) -> str:
+    listen_http2, http2_on = http2_directive()
+    state = RUN / user.pw_name
+    creds = credentials(user.pw_name)
+    servers = []
+    for r in served:
+        servers.append(f"""
+    server {{
+        listen {addr}:443 ssl{listen_http2};
+{http2_on}        server_name {r["host"]};
+        ssl_certificate     {creds}/certs_{r["cert"]["cert"]};
+        ssl_certificate_key {creds}/certs_{r["cert"]["key"]};
+        if ($ssl_server_name != "{r["host"]}") {{
+            return 421;
+        }}
+        location / {{
+            proxy_pass http://unix:{r["socket"]};
+            proxy_http_version 1.1;
+            proxy_set_header Host $host;
+            proxy_set_header X-Forwarded-Proto https;
+            proxy_set_header X-Forwarded-Host $host;
+            proxy_set_header Upgrade $http_upgrade;
+            proxy_set_header Connection $connection_upgrade;
+            proxy_buffering off;
+            proxy_read_timeout 1h;
+            error_page 502 = @down;
+        }}
+        location @down {{
+            default_type text/plain;
+            return 502 "ownenv: project {r["project"]} has no running session, or nothing in it is listening on port {r["port"]}\\n";
+        }}
+    }}""")
+    return f"""# Generated by ownenv-proxy-helper for {user.pw_name}.
+pid       {state}/nginx.pid;
+error_log stderr;
+events {{}}
+
+http {{
+    access_log off;
+    client_body_temp_path {state}/body;
+    proxy_temp_path       {state}/proxy;
+    fastcgi_temp_path     {state}/fastcgi;
+    uwsgi_temp_path       {state}/uwsgi;
+    scgi_temp_path        {state}/scgi;
+    client_max_body_size  0;
+
+    map $http_upgrade $connection_upgrade {{ default upgrade; '' close; }}
+
+    server {{
+        listen {addr}:443 ssl default_server;
+        ssl_reject_handshake on;
+    }}
+{"".join(servers)}
+}}
+"""
+
+
+def write_atomic(path: Path, text: str) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text)
+    tmp.chmod(0o644)
+    os.replace(tmp, path)
+
+
+def nft(script: str, *, check: bool = True) -> subprocess.CompletedProcess:
+    proc = subprocess.run(["nft", "-f", "-"], input=script, text=True, capture_output=True)
+    if check and proc.returncode != 0:
+        raise Refused(f"nft: {proc.stderr.strip()}")
+    return proc
+
+
+TABLE_TEXT = """
+table ip {table} {{
+    map users  {{ type uid : ipv4_addr; }}
+    set owners {{ type ipv4_addr . uid; }}
+    chain nat_out {{
+        type nat hook output priority -100;
+        ip daddr {front} tcp dport {served} dnat ip to meta skuid map @users
+    }}
+    chain filter_out {{
+        type filter hook output priority 0;
+        ip daddr 127.2.0.0-127.255.255.255 tcp dport {ports} ip daddr . meta skuid != @owners reject with tcp reset
+        ip daddr 127.1.0.0/16 tcp dport {ports} reject with tcp reset
+    }}
+}}
+"""
+
+
+def table_intact(front: str) -> bool:
+    nat = subprocess.run(["nft", "list", "chain", "ip", TABLE, "nat_out"], text=True, capture_output=True)
+    flt = subprocess.run(["nft", "list", "chain", "ip", TABLE, "filter_out"], text=True, capture_output=True)
+    return (
+        nat.returncode == 0
+        and f"ip daddr {front} tcp dport 443 dnat" in nat.stdout
+        and "@users" in nat.stdout
+        and flt.returncode == 0
+        and "@owners reject" in flt.stdout
+        and "127.1.0.0/16" in flt.stdout
+    )
+
+
+def live_users() -> list[str]:
+    out = subprocess.run(
+        ["systemctl", "list-units", "--plain", "--no-legend", "--all", "ownenv-proxy@*.service"],
+        text=True, capture_output=True,
+    ).stdout
+    users = []
+    for line in out.splitlines():
+        unit, _, rest = line.partition(" ")
+        state = rest.split()
+        if len(state) >= 2 and state[1] in ("active", "activating", "reloading"):
+            users.append(unit.removeprefix("ownenv-proxy@").removesuffix(".service"))
+    return users
+
+
+def rebuild(front: str) -> None:
+    nft(
+        f"add table ip {TABLE}\ndelete table ip {TABLE}\n"
+        + TABLE_TEXT.format(table=TABLE, front=front, ports=NGINX_PORTS, served=SERVED_PORTS)
+    )
+    for name in live_users():
+        try:
+            uid = pwd.getpwnam(name).pw_uid
+            route(uid, back_end(uid))
+        except (KeyError, Refused) as exc:
+            note(f"could not restore the route for {name}: {exc}")
+
+
+def ensure_table(front: str) -> None:
+    if not table_intact(front):
+        rebuild(front)
+
+
+def route(uid: int, addr: str) -> None:
+    release_route(uid, addr)
+    nft(
+        f"add element ip {TABLE} users {{ {uid} : {addr} }}\n"
+        f"add element ip {TABLE} owners {{ {addr} . {uid} }}\n"
+    )
+
+
+def release_route(uid: int, addr: str) -> None:
+    nft(f"delete element ip {TABLE} users {{ {uid} }}\n", check=False)
+    nft(f"delete element ip {TABLE} owners {{ {addr} . {uid} }}\n", check=False)
+
+
+def stop_all(why: str) -> None:
+    note(f"{why}; stopping every instance rather than leave back ends reachable")
+    subprocess.run(["systemctl", "stop", "ownenv-proxy@*.service"])
+
+
+def guard() -> None:
+    monitor = subprocess.Popen(["nft", "monitor"], stdout=subprocess.PIPE, text=True)
+    assert monitor.stdout
+    try:
+        front, _ = load_admin()
+        ensure_table(front)
+    except Exception as exc:  # noqa: BLE001
+        monitor.kill()
+        stop_all(f"cannot set up the routing table: {exc}")
+        raise
+    try:
+        for line in monitor.stdout:
+            if TABLE not in line and "flush ruleset" not in line:
+                continue
+            if " element " in line:
+                continue
+            front, _ = load_admin()
+            if not table_intact(front):
+                note("routing table changed underneath the proxies; rebuilding it")
+                rebuild(front)
+                if not table_intact(front):
+                    raise Refused("the rebuilt table is still incomplete")
+    except Exception as exc:  # noqa: BLE001
+        stop_all(f"guard failed: {exc}")
+        raise
+    stop_all("nft monitor exited")
+    raise Refused("nft monitor exited")
+
+
+def prepare(username: str) -> None:
+    user = pwd.getpwnam(username)
+    addr = back_end(user.pw_uid)
+    front, certs = load_admin()
+    projects, live = user_projects(user)
+    served = routes(user, projects, live, certs)
+    creds = credentials(username)
+    if creds.is_dir():
+        for r in served:
+            for key in ("cert", "key"):
+                if not (creds / f"certs_{r['cert'][key]}").exists():
+                    raise Refused(
+                        f"{r['cert'][key]} was added after this instance started; "
+                        f"restart it to load it: systemctl restart ownenv-proxy@{username}"
+                    )
+    if not port_free(addr, 443, user.pw_uid):
+        raise Refused(
+            f"cannot listen on {addr}:443: something else holds port 443 on "
+            f"every address; `ss -ltnp 'sport = :443'` shows what"
+        )
+    CONF.mkdir(mode=0o755, exist_ok=True)
+    write_atomic(CONF / f"{username}.conf", nginx_conf(user, addr, served))
+    ensure_table(front)
+    route(user.pw_uid, addr)
+    note(
+        f"{username}: {front} -> {addr} for uid {user.pw_uid}; "
+        f"serving {', '.join(r['host'] for r in served) or 'nothing'}"
+    )
+
+
+def _children(pid: int) -> set[int]:
+    out = set()
+    for stat in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            fields = stat.read_text().rsplit(")", 1)[1].split()
+        except OSError:
+            continue
+        if int(fields[1]) == pid:
+            out.add(int(stat.parent.name))
+    return out
+
+
+def reload(username: str, mainpid: int) -> None:
+    prepare(username)
+    before = _children(mainpid)
+    os.kill(mainpid, signal.SIGHUP)
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if _children(mainpid) - before:
+            return
+        time.sleep(0.1)
+    raise Refused(
+        f"{username}: nginx did not load the new configuration (its log says why); "
+        f"it is still routing by the previous one"
+    )
+
+
+def release(username: str) -> None:
+    user = pwd.getpwnam(username)
+    release_route(user.pw_uid, back_end(user.pw_uid))
+
+
+def main(argv: list[str]) -> int:
+    if argv[:1] == ["read-projects"]:
+        read_projects_as_user()
+        return 0
+    if argv == ["guard"]:
+        try:
+            guard()
+        except Exception as exc:  # noqa: BLE001
+            note(f"guard exiting: {exc}")
+        return 1
+    if argv[:1] == ["reload"] and len(argv) == 3 and argv[2].isdigit():
+        try:
+            reload(argv[1], int(argv[2]))
+        except (Refused, KeyError, ProcessLookupError) as exc:
+            note(str(exc) if isinstance(exc, Refused) else f"cannot reload {argv[1]}: {exc}")
+            return 1
+        return 0
+    if len(argv) != 2 or argv[0] not in ("prepare", "release"):
+        print(
+            "usage: ownenv-proxy-helper {prepare|release} USER | reload USER PID | guard",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        (prepare if argv[0] == "prepare" else release)(argv[1])
+    except (Refused, KeyError) as exc:
+        note(str(exc) if isinstance(exc, Refused) else f"no such user {argv[1]!r}")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

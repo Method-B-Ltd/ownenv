@@ -1,0 +1,41 @@
+# ownenv package cache nftables template (filled by ownenv-cache-helper sync):
+# 1. Squid's uid may only connect to non-local tcp 80/443 and DNS (plus its own port for the watchdog).
+# 2. Only members of the `ownenv` group (@CLIENTS@) may connect to 127.0.0.1:3129.
+# 3. Only a listener in ownenv-cache.service's cgroup (@LISTENER_CGROUP@) may accept on 127.0.0.1:3129.
+
+table inet ownenv_cache
+delete table inet ownenv_cache
+table inet ownenv_cache {
+	set cache_clients {
+		type uid
+		@CLIENTS@
+	}
+
+	chain output {
+		type filter hook output priority filter; policy accept;
+		meta skuid "ownenv-cache" jump squid_out
+		ip daddr 127.0.0.1 tcp dport 3129 ct state new meta skuid != @cache_clients reject with tcp reset
+	}
+
+	chain input {
+		type filter hook input priority filter; policy accept;
+		iif lo ip daddr 127.0.0.1 tcp dport 3129 tcp flags & (syn | ack) == syn jump cache_listener
+	}
+
+	chain cache_listener {
+		socket cgroupv2 level 2 "@LISTENER_CGROUP@" return
+		counter reject with tcp reset
+	}
+
+	chain squid_out {
+		ct state established,related accept
+		ip daddr 127.0.0.1 tcp dport 3129 accept
+		ip daddr 127.0.0.53 meta l4proto { udp, tcp } th dport 53 accept
+		fib daddr type { local, broadcast, multicast } counter reject with icmpx admin-prohibited
+		ip daddr { 169.254.0.0/16, 0.0.0.0/8 } counter reject with icmpx admin-prohibited
+		ip6 daddr { fe80::/10, ::/128 } counter reject with icmpx admin-prohibited
+		meta l4proto tcp tcp dport { 80, 443 } accept
+		meta l4proto { udp, tcp } th dport 53 accept
+		counter reject
+	}
+}

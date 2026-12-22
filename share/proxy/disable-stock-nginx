@@ -1,0 +1,62 @@
+#!/bin/sh
+# Stop the distribution's nginx.service when it is exactly as installed.
+#
+# ownenv-proxy needs the nginx binary and nothing else: each user's instance
+# runs /usr/sbin/nginx with its own config. But Debian and Ubuntu cannot install
+# the binary without nginx-common, whose postinst enables and starts
+# nginx.service with a default site on 0.0.0.0:80 and [::]:80 -- a welcome page
+# open to the network, that nobody asked for, on a machine whose point is
+# containment.
+#
+# So when nginx is untouched -- its two config files as shipped, the default
+# site the only one enabled, nothing in conf.d -- it is serving only that page,
+# and disabling it cannot break anything. Nothing is edited, so
+# `systemctl enable --now nginx` undoes it exactly. Otherwise someone uses this
+# nginx, and it is only reported if something holds a wildcard 80 or 443.
+#
+# Run as root, by ownenv-proxy's postinst on first install and by install.sh.
+set -eu
+
+unit=nginx.service
+
+systemctl cat "$unit" >/dev/null 2>&1 || exit 0
+enabled=$(systemctl is-enabled "$unit" 2>/dev/null || true)
+active=$(systemctl is-active "$unit" 2>/dev/null || true)
+
+pristine() {
+    [ "$(ls -A /etc/nginx/sites-enabled 2>/dev/null)" = default ] || return 1
+    [ "$(readlink -f /etc/nginx/sites-enabled/default)" = /etc/nginx/sites-available/default ] || return 1
+    [ -z "$(ls -A /etc/nginx/conf.d 2>/dev/null)" ] || return 1
+    conffiles=$(dpkg-query -W -f='${Conffiles}\n' nginx-common 2>/dev/null) || return 1
+    for f in /etc/nginx/nginx.conf /etc/nginx/sites-available/default; do
+        want=$(printf '%s\n' "$conffiles" | awk -v f="$f" '$1 == f { print $2 }')
+        [ -n "$want" ] || return 1
+        [ "$(md5sum < "$f" | cut -d' ' -f1)" = "$want" ] || return 1
+    done
+}
+
+if [ "$enabled" = enabled ] || [ "$active" = active ]; then
+    if pristine; then
+        systemctl disable --now "$unit" >/dev/null 2>&1 || true
+        cat <<MSG
+ownenv-proxy: disabled the distribution's nginx.service.
+  It came with the nginx package ownenv-proxy needs, unconfigured, serving a
+  welcome page on 0.0.0.0:80 and [::]:80. ownenv-proxy runs nginx itself and
+  does not use it. To turn it back on:  systemctl enable --now nginx
+MSG
+        exit 0
+    fi
+fi
+
+# Configured, or not ours to touch: say so only if it is listening where it
+# matters -- on every address, which also takes the ports from the proxy's own.
+wild=$(ss -Htln 2>/dev/null | awk '{print $4}' | grep -E '^(0\.0\.0\.0|\*|\[::\]):(80|443)$' || true)
+if [ -n "$wild" ]; then
+    cat <<MSG
+ownenv-proxy: something listens on every address on port 80 or 443:
+$(printf '%s\n' "$wild" | sed 's/^/    /')
+  If that is the distribution's nginx.service and you do not use it, disable it:
+    systemctl disable --now nginx
+  Otherwise keep it off 127.1.0.0/16 and 127.2.0.0/15. See the ownenv-proxy README.
+MSG
+fi

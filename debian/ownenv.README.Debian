@@ -1,0 +1,54 @@
+ownenv for Debian and Ubuntu
+============================
+
+Setup
+-----
+
+Installing `ownenv` pulls in `ownenv-cloud-hypervisor`, `ownenv-virtiofsd`,
+`ownenv-mitmproxy`, `ownenv-cache`, and `ownenv-proxy`.
+
+Once per machine:
+
+    ownenv setup --system
+    sudo gpasswd -a USER ownenv
+    sudo gpasswd -a USER kvm       # then log in again
+
+Once per user:
+
+    ownenv setup                   # config, mitmproxy CA
+    ownenv build                   # default Ubuntu image (`ownenv build nixos` for NixOS)
+
+Packaged session units live in `/usr/lib/systemd/user`; data and templates live
+in `/usr/share/ownenv`. User config stays in `~/.config/ownenv`.
+
+Workspace trust boundary
+------------------------
+
+`/workspace` mounts real host project trees. Every `.git` directory/file is
+read-only (and none can be created) to prevent an agent from planting git hooks
+or config executed on the host.
+
+Also recommended on the host:
+
+  * `git config --global safe.bareRepository explicit` (prevents git from
+    implicitly loading a bare repository created under another name).
+  * Keep direnv allow-lists and editor workspace trust disabled for sandboxed
+    trees, and review changes before running host build scripts.
+
+To let an agent make commits, give it a git remote so it commits in a clone on
+VM-local disk and pushes.
+
+Host services
+-------------
+
+The egress allowlist always blocks host-local and link-local addresses. Declare
+explicit host services under `[services]` in `~/.config/ownenv/config.toml` and
+opt a project in via `host_services`.
+
+Package-download cache
+----------------------
+
+`ownenv-cache` runs a shared loopback Squid on `127.0.0.1:3129` for all `ownenv`
+group members (with no fallback to origin). Check health with
+`ownenv cache status` and `journalctl -u ownenv-cache`. See
+`/usr/share/doc/ownenv-cache/README.md`.

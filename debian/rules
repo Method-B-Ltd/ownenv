@@ -1,0 +1,47 @@
+#!/usr/bin/make -f
+# Built offline: debian/build-deb vendors the forks and crates first.
+
+export PYBUILD_NAME = ownenv
+export PYBUILD_DESTDIR_python3 = debian/ownenv
+export PYBUILD_DISABLE = test
+export DEB_BUILD_MAINT_OPTIONS = hardening=+all
+include /usr/share/dpkg/buildflags.mk
+include /usr/share/dpkg/buildtools.mk
+
+CARGO_HOME := $(CURDIR)/debian/cargo-home
+# Clear RUSTFLAGS so guest/.cargo/config.toml's static-pie settings apply.
+CARGO = env -u RUSTFLAGS CARGO_HOME=$(CARGO_HOME) cargo build --release --frozen
+
+%:
+	dh $@ --with python3 --buildsystem=pybuild
+
+$(CARGO_HOME)/config.toml: debian/cargo-vendor.toml
+	mkdir -p $(CARGO_HOME)
+	sed 's|^directory = .*|directory = "$(CURDIR)/debian/cargo-vendor"|' $< > $@
+
+override_dh_auto_build: $(CARGO_HOME)/config.toml
+	dh_auto_build
+	cd guest && $(CARGO)
+	cd virtiofsd/vendor/virtiofsd && $(CARGO)
+	cd cloud-hypervisor/vendor/cloud-hypervisor && $(CARGO)
+	mkdir -p debian/generated
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra $(LDFLAGS) \
+	    -o debian/generated/ownenv-cache-watchdog share/cache/ownenv-cache-watchdog.c
+	PYTHONPATH=src debian/render-units /usr/bin/ownenv debian/generated
+
+override_dh_strip:
+	# Exclude CLOUDHV.fd: it is a prebuilt PVH ELF without sections that strip rejects.
+	dh_strip --no-automatic-dbgsym -XCLOUDHV.fd
+
+execute_before_dh_installsystemd:
+	dh_installsysusers
+
+# Preserve vendored Cargo.toml.orig files checksummed by cargo.
+override_dh_clean:
+	dh_clean -X Cargo.toml.orig
+
+override_dh_auto_clean:
+	dh_auto_clean
+	rm -rf guest/target virtiofsd/vendor/virtiofsd/target \
+	    cloud-hypervisor/vendor/cloud-hypervisor/target \
+	    debian/cargo-home debian/generated

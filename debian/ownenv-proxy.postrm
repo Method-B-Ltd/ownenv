@@ -1,0 +1,15 @@
+#!/bin/sh
+set -e
+
+# After the guard has been stopped (debhelper's prerm), so nothing puts it back.
+if [ "$1" = remove ] && command -v nft >/dev/null 2>&1; then
+    nft delete table ip ownenv_proxy >/dev/null 2>&1 || true
+fi
+if [ "$1" = purge ]; then
+    # The certificates are the administrator's, not ours: left in place if any
+    # are still there.
+    rmdir --ignore-fail-on-non-empty /etc/ownenv/proxy/certs /etc/ownenv/proxy /etc/ownenv 2>/dev/null || true
+fi
+
+#DEBHELPER#
+exit 0

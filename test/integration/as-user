@@ -1,0 +1,14 @@
+#!/bin/sh
+# Run a command as the test user, with their full group list and the
+# environment their systemd user manager listens on.
+#
+#   test/integration/as-user [-u USER] COMMAND...
+#
+# From a shell that predates the user's group changes (or another account),
+# `sudo -u` re-reads the groups, and the two variables let `systemctl --user`
+# reach the manager.
+user=${OWNENV_TEST_USER:-$(id -un)}
+if [ "${1:-}" = "-u" ]; then user=$2; shift 2; fi
+uid=$(id -u "$user")
+exec sudo -n -u "$user" -H env XDG_RUNTIME_DIR="/run/user/$uid" \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" USER="$user" "$@"

@@ -1,0 +1,285 @@
+"""Debian packaging checks: sysusers, polkit, logrotate, AppArmor, triggers, and units."""
+
+import os
+import subprocess
+import textwrap
+import types
+from pathlib import Path
+
+import pytest
+
+DEBIAN = Path(__file__).resolve().parent.parent / "debian"
+RULE = (DEBIAN.parent / "share/proxy/50-ownenv-proxy.rules").read_text()
+
+
+def test_sysusers_and_polkit_declare_ownenv_group():
+    for pkg in ("ownenv-proxy", "ownenv-cache"):
+        assert (DEBIAN / f"{pkg}.postinst").read_text().count("#DEBHELPER#") == 1
+        assert "g ownenv - -" in (DEBIAN / f"{pkg}.sysusers").read_text()
+    assert 'isInGroup("ownenv")' in RULE
+
+
+def test_cache_triggers_reload_when_modules_change():
+    triggers = (DEBIAN / "ownenv-cache.triggers").read_text()
+    assert "interest-noawait /usr/share/ownenv/modules" in triggers
+    postinst = (DEBIAN / "ownenv-cache.postinst").read_text()
+    assert '"$1" = triggered' in postinst and "try-reload-or-restart ownenv-cache.service" in postinst
+
+
+# -- logrotate ---------------------------------------------------------------
+
+def _postrotate() -> str:
+    text = (DEBIAN / "ownenv-cache.logrotate").read_text()
+    return text[text.index("postrotate\n") + len("postrotate\n"):text.index("endscript")]
+
+
+@pytest.mark.parametrize("active, kill_rc, want_rc, want_kill", [
+    (0, 0, 0, True),     # running: signalled
+    (3, 0, 0, False),    # stopped: nothing to reopen, nothing to report
+    (0, 1, 1, True),     # running but the signal failed: logrotate must hear of it
+])
+def test_postrotate_signals_squid_and_does_not_hide_a_failure(tmp_path, active, kill_rc,
+                                                              want_rc, want_kill):
+    """A silenced failure would leave Squid writing to a renamed, later
+    deleted log. Run against a stand-in systemctl."""
+    calls = tmp_path / "calls"
+    stub = tmp_path / "systemctl"
+    stub.write_text(textwrap.dedent(f"""\
+        #!/bin/sh
+        echo "$*" >> {calls}
+        case $1 in is-active) exit {active};; kill) exit {kill_rc};; esac
+        exit 99
+        """))
+    stub.chmod(0o755)
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"}
+    rc = subprocess.run(["sh", "-ec", _postrotate()], env=env).returncode
+    assert rc == want_rc
+    killed = [c for c in calls.read_text().splitlines() if c.startswith("kill ")]
+    assert killed == (["kill --signal=USR1 --kill-whom=main ownenv-cache.service"] if want_kill else [])
+
+
+# -- AppArmor: on by default, never in the way of installing or starting ------
+
+def _cache_function(name: str) -> str:
+    text = (DEBIAN / "ownenv-cache.postinst").read_text()
+    start = text.index(f"{name}() {{")
+    return text[start:text.index("\n}\n", start) + 3]
+
+
+@pytest.fixture
+def aa(tmp_path):
+    """A root for ownenv_apparmor: apparmor.d, the kernel switch, and a stand-in parser."""
+    root = tmp_path / "root"
+    (root / "etc/apparmor.d").mkdir(parents=True)
+    (root / "sys/module/apparmor/parameters").mkdir(parents=True)
+    (root / "sys/module/apparmor/parameters/enabled").write_text("Y\n")
+    (root / "run/systemd/system").mkdir(parents=True)          # a booted system
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    calls = tmp_path / "calls"
+
+    def parser(rc=0):
+        p = bin_ / "apparmor_parser"
+        p.write_text(f'#!/bin/sh\necho "$*" >> {calls}\n'
+                     + ('echo "AppArmor parser error: bad rule" >&2\n' if rc else "")
+                     + f"exit {rc}\n")
+        p.chmod(0o755)
+
+    def run(path_has_parser=True):
+        path = f"{bin_}:/usr/bin:/bin" if path_has_parser else "/usr/bin:/bin"
+        if not path_has_parser:
+            (bin_ / "apparmor_parser").unlink(missing_ok=True)
+        script = (_cache_function("ownenv_live_kernel") + _cache_function("ownenv_apparmor")
+                  + f'ownenv_apparmor "{root}"\n')
+        return subprocess.run(["sh", "-ec", script], env={"PATH": path},
+                              capture_output=True, text=True)
+
+    link = root / "etc/apparmor.d/ownenv-cache"
+    loads = lambda: calls.read_text().splitlines() if calls.exists() else []  # noqa: E731
+    return types.SimpleNamespace(root=root, parser=parser, run=run, link=link, loads=loads)
+
+
+PROFILE = "/usr/share/ownenv/cache/apparmor-ownenv-cache"
+
+
+def test_postinst_links_and_loads_the_profile(aa):
+    aa.parser()
+    r = aa.run()
+    assert r.returncode == 0 and r.stdout == r.stderr == ""
+    assert os.readlink(aa.link) == PROFILE
+    assert aa.loads() == [f"-r -W {aa.link}"]
+    # An upgrade: the same link, loaded again (the new profile, before the restart).
+    assert aa.run().returncode == 0 and len(aa.loads()) == 2
+
+
+def test_postinst_never_loads_into_a_kernel_that_is_not_this_systems(aa):
+    """A chroot or image build (no booted systemd) or a container: the link,
+    which apparmor.service loads at boot, but no load -- that would be the
+    host's kernel, under the host's own ownenv-cache."""
+    import shutil
+    aa.parser()
+    shutil.rmtree(aa.root / "run/systemd/system")
+    r = aa.run()
+    assert r.returncode == 0 and r.stderr == "" and aa.loads() == []
+    assert r.stdout.count("\n") == 1 and "linked but not loaded" in r.stdout
+    assert os.readlink(aa.link) == PROFILE
+    (aa.root / "run/systemd/system").mkdir()
+    (aa.root / "run/systemd/container").write_text("lxc\n")
+    r = aa.run()
+    assert "linked but not loaded" in r.stdout and aa.loads() == []
+
+
+def test_postrm_changes_the_kernel_only_on_the_live_system():
+    def body(name, pkg):
+        text = (DEBIAN / pkg).read_text()
+        start = text.index(f"{name}() {{")
+        return text[start:text.index("\n}\n", start) + 3]
+    # One function, the same in both scripts, so they cannot drift apart.
+    assert body("ownenv_live_kernel", "ownenv-cache.postinst") == \
+        body("ownenv_live_kernel", "ownenv-cache.postrm")
+    postrm = (DEBIAN / "ownenv-cache.postrm").read_text()
+    for cmd, kind in (("nft delete table", "nft"), ("apparmor_parser -R", "apparmor")):
+        line = postrm[:postrm.index(cmd)].rsplit("\n    if ", 1)[1].split("\n", 1)[0]
+        assert f'ownenv_live_kernel "" {kind}' in line, line
+    postinst = (DEBIAN / "ownenv-cache.postinst").read_text()
+    assert postinst.count("apparmor_parser -r") == 1
+    assert postinst.index('ownenv_live_kernel "$root" apparmor') < postinst.index("apparmor_parser -r")
+
+
+def test_postinst_without_apparmor_in_the_kernel_skips_with_one_line(aa):
+    aa.parser()
+    (aa.root / "sys/module/apparmor/parameters/enabled").write_text("N\n")
+    r = aa.run()
+    assert r.returncode == 0 and r.stderr == ""
+    assert r.stdout.count("\n") == 1 and "not enabled in this kernel" in r.stdout
+    assert aa.loads() == []
+    # Linked anyway, so turning AppArmor on later loads it at boot.
+    assert os.readlink(aa.link) == PROFILE
+    # No AppArmor module at all.
+    (aa.root / "sys/module/apparmor/parameters/enabled").unlink()
+    assert "not enabled in this kernel" in aa.run().stdout and aa.loads() == []
+
+
+def test_postinst_without_the_tools_skips_with_one_line(aa):
+    import shutil
+    shutil.rmtree(aa.root / "etc/apparmor.d")      # the apparmor package is not installed
+    r = aa.run(path_has_parser=False)
+    assert r.returncode == 0 and r.stdout.count("\n") == 1 and "apt install apparmor" in r.stdout
+    assert not aa.link.exists() and not aa.link.is_symlink()
+
+
+def test_postinst_leaves_an_admins_disable_alone(aa):
+    aa.parser()
+    (aa.root / "etc/apparmor.d/disable").mkdir()
+    (aa.root / "etc/apparmor.d/disable/ownenv-cache").symlink_to("/etc/apparmor.d/ownenv-cache")
+    r = aa.run()
+    assert r.returncode == 0 and "disabled by an admin" in r.stdout and aa.loads() == []
+
+
+def test_a_profile_that_fails_to_load_does_not_fail_the_install(aa):
+    aa.parser(rc=1)
+    r = aa.run()
+    assert r.returncode == 0
+    assert "bad rule" in r.stderr and "did not load" in r.stderr and "ownenv cache status" in r.stderr
+
+
+def test_postinst_keeps_an_admins_own_profile_file(aa):
+    aa.parser()
+    aa.link.write_text("profile ownenv-cache { }\n")
+    assert aa.run().returncode == 0
+    assert not aa.link.is_symlink() and aa.link.read_text() == "profile ownenv-cache { }\n"
+    assert aa.loads() == [f"-r -W {aa.link}"]
+
+
+def test_postinst_order_and_postrm_unload():
+    text = (DEBIAN / "ownenv-cache.postinst").read_text()
+    # Loaded before debhelper's snippet restarts the unit under it, on configure.
+    assert text.index("    ownenv_apparmor\n") < text.index("\n#DEBHELPER#\n")
+    postrm = (DEBIAN / "ownenv-cache.postrm").read_text()
+    remove = postrm[postrm.index('"$1" = remove'):postrm.index('"$1" = purge')]
+    assert "apparmor_parser -R" in remove and "rm -f /etc/apparmor.d/ownenv-cache" in remove
+    purge = postrm[postrm.index('"$1" = purge'):]
+    assert "rm -f /etc/apparmor.d/disable/ownenv-cache" in purge
+
+
+def test_session_unit_outlasts_what_prepare_itself_allows():
+    """TimeoutStartSec must exceed session-prepare's own agent wait budget."""
+    from ownenv.config import AGENT_WAIT_S, SESSION_START_TIMEOUT_S
+    from ownenv.setup import SESSION_UNIT
+
+    assert SESSION_START_TIMEOUT_S > AGENT_WAIT_S, (
+        "the unit would kill session-prepare before prepare gives up on the agent"
+    )
+    unit = SESSION_UNIT.format(bin="/usr/bin/ownenv",
+                               start_timeout=SESSION_START_TIMEOUT_S)
+    assert f"TimeoutStartSec={SESSION_START_TIMEOUT_S}" in unit, (
+        "the unit must carry an explicit start timeout, not inherit systemd's 90s"
+    )
+
+
+def test_stale_guest_binary_is_refused_before_it_bricks_the_vm(tmp_path):
+    """Refuse pushing an ownenv-guest binary missing required subcommands."""
+    from ownenv.image import _check_guest_binary
+    from ownenv.vmm import VmmError
+
+    old = tmp_path / "old-guest"
+    old.write_text("#!/bin/sh\necho 'ownenv-guest forward ...' >&2\n")
+    old.chmod(0o755)
+    try:
+        _check_guest_binary(old)
+    except VmmError as exc:
+        assert "agent" in str(exc), exc
+    else:
+        raise AssertionError("a guest binary with no `agent` verb must be refused")
+
+    current = tmp_path / "current-guest"
+    current.write_text("#!/bin/sh\nprintf 'ownenv-guest agent\\nownenv-guest forward\\n' >&2\n")
+    current.chmod(0o755)
+    _check_guest_binary(current)  # must not raise
+
+
+def test_the_deb_renders_units_the_same_way_setup_does():
+    """Both `ownenv setup` and `debian/rules` render units through `render_units()`."""
+    from pathlib import Path
+
+    from ownenv.setup import render_units
+
+    rendered = render_units("/usr/bin/ownenv")
+    assert set(rendered) == {"ownenv@.service"}
+    for text in rendered.values():
+        assert "/usr/bin/ownenv" in text
+        assert "{" not in text.replace("${", ""), "an unfilled placeholder is left"
+
+    rules = Path(__file__).resolve().parents[1] / "debian" / "rules"
+    body = rules.read_text()
+    assert "render-units" in body, "debian/rules must use the shared renderer script"
+    assert "SESSION_UNIT.format" not in body, (
+        "formatting the template in debian/rules is the drift this prevents"
+    )
+
+
+def test_rm_and_clean_can_reach_the_build_vm():
+    """`ownenv rm` and `ownenv clean` handle `ownenv-build` without a project config."""
+    import inspect
+
+    from ownenv import cli
+
+    rm = inspect.getsource(cli.cmd_rm)
+    assert "BUILD_INSTANCE" in rm, "rm must honour the name the build advertises"
+    assert rm.index("BUILD_INSTANCE") < rm.index("_resolve("), (
+        "the build VM must be handled before _resolve rejects it"
+    )
+    assert "BUILD_INSTANCE" in inspect.getsource(cli.cmd_clean), (
+        "clean is where people look for something still running"
+    )
+
+
+def test_ownenv_package_declares_image_and_seed_runtime_dependencies():
+    """`Package: ownenv` must declare dosfstools, mtools, and qemu-utils."""
+    control = (DEBIAN / "control").read_text()
+    stanzas = [s for s in control.split("\n\n") if s.startswith("Package: ownenv\n")]
+    assert len(stanzas) == 1
+    stanza = stanzas[0]
+    depends = stanza[stanza.index("Depends:"):stanza.index("Description:")]
+    for dep in ("dosfstools", "mtools", "qemu-utils"):
+        assert f"\n {dep}," in depends, f"Package: ownenv missing Depends entry for {dep}"

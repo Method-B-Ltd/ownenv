@@ -1,0 +1,6 @@
+share/guest usr/share/ownenv/
+share/mitm usr/share/ownenv/
+share/modules usr/share/ownenv/
+share/templates usr/share/ownenv/
+guest/target/release/ownenv-guest usr/lib/ownenv/
+debian/generated/ownenv@.service usr/lib/systemd/user/

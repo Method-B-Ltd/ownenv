@@ -1,0 +1,485 @@
+#!/usr/bin/python3 -I
+"""Root helper for `ownenv-cache.service`.
+
+  sync             sync tokens, cacheable hosts, conf.d includes, nftables rules, and disk cap
+  members-changed  reload the cache when `ownenv` group membership changes
+  guard            restore the nftables table if flushed; stop Squid on failure
+  clear            stop Squid, empty the store, restart Squid
+  apparmor on|off  enable or disable the AppArmor profile
+  stock-squid      disable an unmodified distro squid.service on first install
+
+Standalone (imports nothing from ownenv) because it runs as root.
+"""
+
+from __future__ import annotations
+
+import grp
+import hashlib
+import os
+import pwd
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import time
+import tomllib
+from pathlib import Path
+
+# Env overrides are honoured only when non-root (for unit tests).
+_ROOT = os.geteuid() == 0
+
+
+def _path(var: str, default: str) -> Path:
+    return Path(default if _ROOT else (os.environ.get(var) or default))
+
+
+SHARE = _path("OWNENV_CACHE_SHARE", "/usr/share/ownenv/cache")
+STATE = _path("OWNENV_CACHE_STATE", "/var/lib/ownenv-cache")
+MODULES_SHARE = _path("OWNENV_MODULES_SHARE", "/usr/share/ownenv/modules")
+MODULES_ETC = _path("OWNENV_MODULES_ETC", "/etc/ownenv/modules")
+CONF_D = Path("/etc/ownenv-cache/conf.d")
+STORAGE_CONF = Path("/etc/ownenv-cache/storage.conf")
+LOCAL_INCLUDES = STATE / "conf.d-includes.conf"
+CACHEABLE_HOSTS = STATE / "cacheable-hosts"
+CLIENTS = STATE / "clients"
+SQUID_TOKENS = STATE / "squid-tokens"
+WATCHDOG_TOKEN = STATE / "watchdog-token"
+STORE = Path("/var/cache/ownenv-cache")
+GROUP = "ownenv"
+SQUID_USER = "ownenv-cache"
+UNIT = "ownenv-cache.service"
+TABLE = "ownenv_cache"
+APPARMOR_LINK = Path("/etc/apparmor.d/ownenv-cache")
+APPARMOR_DISABLE = Path("/etc/apparmor.d/disable/ownenv-cache")
+APPARMOR_PROFILE = SHARE / "apparmor-ownenv-cache"
+DSTDOMAIN_RE = re.compile(
+    r"^\.?[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$"
+)
+
+LISTENER_CGROUP = f"system.slice/{UNIT}"
+CGROUP_ROOT = Path("/sys/fs/cgroup")
+LISTENER_STATE = STATE / "listener-rule"
+ENFORCED, CLOSED, OFF = "enforced", "closed", "off"
+
+STORE_OVERHEAD = 0.05
+FS_RESERVE = 0.05
+MIB = 2 ** 20
+FS_RESERVE_MAX = 2048 * MIB
+
+SETTLE = 2.0
+MAX_RELOADS = 5
+
+
+def note(msg: str) -> None:
+    print(f"ownenv-cache-helper: {msg}", file=sys.stderr, flush=True)
+
+
+def client_uids() -> list[int]:
+    try:
+        g = grp.getgrnam(GROUP)
+    except KeyError:
+        return []
+    uids = set()
+    for name in g.gr_mem:
+        try:
+            uids.add(pwd.getpwnam(name).pw_uid)
+        except KeyError:
+            pass
+    uids |= {p.pw_uid for p in pwd.getpwall() if p.pw_gid == g.gr_gid}
+    uids -= {0, pwd.getpwnam(SQUID_USER).pw_uid}
+    return sorted(uids)
+
+
+def _valid(token: str) -> bool:
+    return len(token) == 64 and all(c in "0123456789abcdef" for c in token)
+
+
+def _write_atomic(path: Path, text: str, uid: int, gid: int, mode: int) -> None:
+    tmp = path.with_name(f".{path.name}.{os.getpid()}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        os.write(fd, text.encode("ascii"))
+        os.fchown(fd, uid, gid)
+        os.fchmod(fd, mode)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+
+
+def _kept_token(path: Path) -> str:
+    token = ""
+    if path.is_file() and not path.is_symlink():
+        token = path.read_text(encoding="ascii", errors="replace").strip()
+    return token if _valid(token) else secrets.token_hex(32)
+
+
+def sync_tokens(uids: list[int]) -> list[str]:
+    for d, mode in ((STATE, 0o755), (CLIENTS, 0o711)):
+        d.mkdir(mode=mode, exist_ok=True)
+        os.chown(d, 0, 0)
+        os.chmod(d, mode)
+    tokens = []
+    for uid in uids:
+        path = CLIENTS / str(uid)
+        token = _kept_token(path)
+        _write_atomic(path, token + "\n", uid, 0, 0o400)
+        tokens.append(token)
+    keep = {str(u) for u in uids}
+    for entry in CLIENTS.iterdir():
+        if entry.name not in keep:
+            entry.unlink()
+    squid_gid = grp.getgrnam(SQUID_USER).gr_gid
+    watchdog = _kept_token(WATCHDOG_TOKEN)
+    _write_atomic(WATCHDOG_TOKEN, watchdog + "\n", 0, squid_gid, 0o640)
+    tokens.append(watchdog)
+    _write_atomic(SQUID_TOKENS, "".join(f"^{t}$\n" for t in tokens), 0, squid_gid, 0o640)
+    return tokens
+
+
+def render_nft(uids: list[int], listener: str = ENFORCED) -> str:
+    elements = f"elements = {{ {', '.join(map(str, uids))} }}" if uids else ""
+    drop = {
+        ENFORCED: (),
+        CLOSED: ("@LISTENER_CGROUP@",),
+        OFF: ("@LISTENER_CGROUP@", "jump cache_listener"),
+    }[listener]
+    text = (SHARE / "ownenv-cache.nft").read_text().replace("@CLIENTS@", elements)
+    lines = [l for l in text.splitlines(keepends=True) if not any(d in l for d in drop)]
+    return "".join(lines).replace("@LISTENER_CGROUP@", LISTENER_CGROUP)
+
+
+def _nft(text: str) -> str:
+    r = subprocess.run(["nft", "-f", "-"], input=text, text=True, capture_output=True)
+    return "" if r.returncode == 0 else (r.stderr.strip() or f"nft exited {r.returncode}")
+
+
+def load_nft(uids: list[int]) -> None:
+    why = ""
+    if not (CGROUP_ROOT / "cgroup.controllers").is_file():
+        mode, why = OFF, f"no cgroup v2 hierarchy at {CGROUP_ROOT} (a cgroup v1 or hybrid host)"
+    else:
+        mode = ENFORCED if (CGROUP_ROOT / LISTENER_CGROUP).is_dir() else CLOSED
+    err = _nft(render_nft(uids, mode))
+    if err and mode == ENFORCED and not (CGROUP_ROOT / LISTENER_CGROUP).is_dir():
+        mode = CLOSED
+        err = _nft(render_nft(uids, mode))
+    if err and mode == ENFORCED:
+        note(f"nft could not load the rule that only {UNIT} may listen on Squid's port: {err}")
+        mode, why = OFF, "nft could not load it (Linux >= 5.13 with nft `socket cgroupv2` needed)"
+        err = _nft(render_nft(uids, mode))
+    if err:
+        note(err)
+        raise subprocess.CalledProcessError(1, ["nft", "-f", "-"])
+    if mode == OFF:
+        note(
+            f"WARNING: NOT ENFORCED -- any local user who binds 127.0.0.1:3129 while Squid is "
+            f"down receives the sessions' cache requests and tokens: {why}. Needs cgroup v2 "
+            f"and Linux >= 5.13"
+        )
+    LISTENER_STATE.parent.mkdir(mode=0o755, exist_ok=True)
+    _write_atomic(LISTENER_STATE, f"{mode} {why}".rstrip() + "\n", 0, 0, 0o644)
+
+
+def collect_cacheable_hosts() -> list[str]:
+    """Collect validated Squid dstdomain entries from packaged and /etc modules."""
+    manifests: dict[str, Path] = {}
+    for base in (MODULES_SHARE, MODULES_ETC):
+        if not base.is_dir():
+            continue
+        for entry in sorted(base.iterdir()):
+            manifest = entry / "module.toml"
+            if entry.is_dir() and manifest.is_file():
+                manifests[entry.name] = manifest
+    hosts: set[str] = set()
+    for manifest in manifests.values():
+        try:
+            raw = tomllib.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+            note(f"skipping unreadable module {manifest}: {exc}")
+            continue
+        entries = raw.get("cacheable_hosts", [])
+        if not isinstance(entries, list):
+            note(f"{manifest}: cacheable_hosts is not a list; ignoring")
+            continue
+        for item in entries:
+            if not isinstance(item, str):
+                note(f"{manifest}: ignoring non-string cacheable_hosts entry {item!r}")
+                continue
+            host = item.strip().lower()
+            if not DSTDOMAIN_RE.match(host):
+                note(f"{manifest}: ignoring invalid cacheable_hosts entry {item!r}")
+                continue
+            hosts.add(host)
+    return sorted(hosts)
+
+
+def write_cacheable_hosts() -> list[str]:
+    hosts = collect_cacheable_hosts()
+    body = "".join(f"{h}\n" for h in hosts) if hosts else ".invalid\n"
+    text = "# Generated by ownenv-cache-helper sync from system modules.\n" + body
+    _write_atomic(CACHEABLE_HOSTS, text, 0, 0, 0o644)
+    return hosts
+
+
+def write_local_includes() -> None:
+    files = sorted(p for p in CONF_D.glob("*.conf") if p.is_file()) if CONF_D.is_dir() else []
+    text = (
+        "# Generated by ownenv-cache-helper sync from /etc/ownenv-cache/conf.d.\n"
+        + "".join(f"include {p}\n" for p in files)
+    )
+    _write_atomic(LOCAL_INCLUDES, text, 0, 0, 0o644)
+
+
+def cache_dirs(text: str) -> list[tuple[Path, int]]:
+    out = []
+    for line in text.splitlines():
+        f = line.split("#", 1)[0].split()
+        if len(f) >= 4 and f[0] == "cache_dir" and f[3].isdigit():
+            out.append((Path(f[2]), int(f[3])))
+    return out
+
+
+def _du(path: Path) -> int:
+    total = 0
+    for dirpath, _, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.lstat(os.path.join(dirpath, name)).st_blocks * 512
+            except OSError:
+                pass
+    return total
+
+
+def storage_problem(conf: Path = STORAGE_CONF) -> str:
+    """Verify the configured cache_dir size cap fits its filesystem with headroom."""
+    try:
+        dirs = cache_dirs(conf.read_text())
+    except OSError as exc:
+        return f"cannot read {conf}: {exc}"
+    by_fs: dict[int, list[tuple[Path, int]]] = {}
+    for path, mb in dirs:
+        try:
+            dev = os.stat(path).st_dev
+        except OSError:
+            continue
+        by_fs.setdefault(dev, []).append((path, mb))
+    for group in by_fs.values():
+        st = os.statvfs(group[0][0])
+        size, free = st.f_blocks * st.f_frsize, st.f_bavail * st.f_frsize
+        mb = sum(m for _, m in group)
+        reserve = min(size * FS_RESERVE, FS_RESERVE_MAX)
+        need = mb * MIB * (1 + STORE_OVERHEAD) + reserve
+        room = free + sum(_du(p) for p, _ in group)
+        if need > room:
+            what = (
+                f"cache_dir {group[0][0]} is capped at {mb} MB"
+                if len(group) == 1 else
+                f"cache_dirs {', '.join(str(p) for p, _ in group)} share one filesystem, "
+                f"capped at {mb} MB together"
+            )
+            max_cap = max(0, (room - reserve) / (1 + STORE_OVERHEAD) / MIB)
+            reserve_note = (
+                f"{FS_RESERVE_MAX // MIB} MB of the disk kept free"
+                if size * FS_RESERVE > FS_RESERVE_MAX else
+                f"{FS_RESERVE:.0%} of the disk kept free"
+            )
+            return (
+                f"{what} in {conf}, but that filesystem ({size / MIB:.0f} MB) has room for "
+                f"only {room / MIB:.0f} MB including what the store holds now, and Squid needs "
+                f"{need / MIB:.0f} MB for that cap (+{STORE_OVERHEAD:.0%} for its own files, "
+                f"{reserve_note}). Lower the cap (at most about "
+                f"{max_cap:.0f} MB{' in all' if len(group) > 1 else ''}) or free space, then: "
+                f"sudo systemctl restart {UNIT}"
+            )
+    return ""
+
+
+def sync() -> None:
+    uids = client_uids()
+    sync_tokens(uids)
+    write_cacheable_hosts()
+    write_local_includes()
+    load_nft(uids)
+    if why := storage_problem():
+        note(why)
+        raise SystemExit(1)
+    names = []
+    for uid in uids:
+        try:
+            names.append(pwd.getpwuid(uid).pw_name)
+        except KeyError:
+            names.append(str(uid))
+    note(f"{len(uids)} client(s) in {GROUP}: {', '.join(names) or 'none -- nobody can use the cache'}")
+
+
+def synced_uids() -> list[int]:
+    try:
+        return sorted(int(p.name) for p in CLIENTS.iterdir() if p.name.isdigit())
+    except OSError:
+        return []
+
+
+def members_changed() -> None:
+    time.sleep(SETTLE)
+    for _ in range(MAX_RELOADS):
+        if client_uids() == synced_uids() or not _running():
+            return
+        note(f"clients of {UNIT} changed; reloading it")
+        subprocess.run(["systemctl", "try-reload-or-restart", UNIT], check=True)
+        time.sleep(SETTLE)
+    note(f"{GROUP} is still changing after {MAX_RELOADS} reloads; the next change syncs it")
+
+
+def table_intact() -> bool:
+    return subprocess.run(
+        ["nft", "list", "table", "inet", TABLE], capture_output=True,
+    ).returncode == 0
+
+
+def guard() -> None:
+    monitor = subprocess.Popen(["nft", "monitor"], stdout=subprocess.PIPE, text=True)
+    assert monitor.stdout
+    try:
+        if not table_intact():
+            load_nft(client_uids())
+        for line in monitor.stdout:
+            if TABLE not in line and "flush ruleset" not in line:
+                continue
+            if not table_intact():
+                note("nft table removed underneath the cache; reloading it")
+                load_nft(client_uids())
+                if not table_intact():
+                    raise RuntimeError("the table could not be reloaded")
+    except Exception as exc:  # noqa: BLE001
+        monitor.kill()
+        note(f"guard failed ({exc}); stopping {UNIT}")
+        subprocess.run(["systemctl", "stop", "--no-block", UNIT], check=False)
+        raise
+    subprocess.run(["systemctl", "stop", "--no-block", UNIT], check=False)
+    raise RuntimeError("nft monitor exited")
+
+
+def _running() -> bool:
+    state = subprocess.run(["systemctl", "is-active", UNIT], capture_output=True, text=True)
+    return state.stdout.strip() in ("active", "activating", "reloading")
+
+
+def _active() -> bool:
+    return subprocess.run(["systemctl", "is-active", "--quiet", UNIT]).returncode == 0
+
+
+def clear() -> None:
+    was_active = _active()
+    subprocess.run(["systemctl", "stop", UNIT], check=True)
+    removed = 0
+    if STORE.is_dir():
+        for entry in STORE.iterdir():
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry)
+            else:
+                entry.unlink()
+            removed += 1
+    note(f"emptied {STORE} ({removed} entries)")
+    if was_active:
+        subprocess.run(["systemctl", "start", UNIT], check=True)
+        note(f"started {UNIT} again")
+
+
+def apparmor(mode: str) -> None:
+    if mode == "on":
+        if not Path("/sys/kernel/security/apparmor").is_dir():
+            raise SystemExit("AppArmor is not enabled in this kernel")
+        APPARMOR_DISABLE.unlink(missing_ok=True)
+        if APPARMOR_LINK.is_symlink() or not APPARMOR_LINK.exists():
+            APPARMOR_LINK.unlink(missing_ok=True)
+            APPARMOR_LINK.symlink_to(APPARMOR_PROFILE)
+        subprocess.run(["apparmor_parser", "-r", "-W", str(APPARMOR_LINK)], check=True)
+    elif mode == "off":
+        APPARMOR_DISABLE.parent.mkdir(parents=True, exist_ok=True)
+        if not (APPARMOR_DISABLE.exists() or APPARMOR_DISABLE.is_symlink()):
+            APPARMOR_DISABLE.symlink_to(APPARMOR_LINK)
+        subprocess.run(["apparmor_parser", "-R", str(APPARMOR_LINK)], check=False)
+    else:
+        raise SystemExit("usage: ownenv-cache-helper apparmor on|off")
+    subprocess.run(["systemctl", "try-restart", UNIT], check=True)
+    note(f"AppArmor profile {mode}; {UNIT} restarted if it was running")
+
+
+def _dpkg_md5(package: str, path: str) -> str | None:
+    out = subprocess.run(
+        ["dpkg-query", "-W", "-f=${Conffiles}\\n", package],
+        capture_output=True, text=True,
+    ).stdout
+    for line in out.splitlines():
+        f = line.split()
+        if len(f) >= 2 and f[0] == path:
+            return f[1]
+    return None
+
+
+def _md5(path: str) -> str | None:
+    try:
+        return hashlib.md5(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def stock_squid() -> None:
+    """Disable distro squid.service if unmodified; leave configured instances alone."""
+    unit = "squid.service"
+    if subprocess.run(["systemctl", "cat", unit], capture_output=True).returncode:
+        return
+
+    def state(verb: str) -> str:
+        return subprocess.run(
+            ["systemctl", verb, unit], capture_output=True, text=True,
+        ).stdout.strip()
+
+    if state("is-enabled") != "enabled" and state("is-active") != "active":
+        return
+    conf_d = (
+        sorted(p.name for p in Path("/etc/squid/conf.d").glob("*"))
+        if Path("/etc/squid/conf.d").is_dir() else []
+    )
+    pristine = conf_d == ["debian.conf"] and all(
+        (want := _dpkg_md5("squid", f)) is not None and _md5(f) == want
+        for f in ("/etc/squid/squid.conf", "/etc/squid/conf.d/debian.conf")
+    )
+    if pristine:
+        subprocess.run(["systemctl", "disable", "--now", unit], capture_output=True)
+        print(
+            "ownenv-cache: disabled the distribution's squid.service (unconfigured).\n"
+            "  To turn it back on:  systemctl enable --now squid"
+        )
+    else:
+        print(
+            "ownenv-cache: the distribution's squid.service is configured; leaving it running.\n"
+            "  ownenv-cache listens on 127.0.0.1:3129."
+        )
+
+
+def main(argv: list[str]) -> int:
+    if os.geteuid() != 0:
+        raise SystemExit("ownenv-cache-helper: run as root")
+    cmd, args = (argv[0], argv[1:]) if argv else ("", [])
+    if cmd == "sync" and not args:
+        sync()
+    elif cmd == "members-changed" and not args:
+        members_changed()
+    elif cmd == "guard" and not args:
+        guard()
+    elif cmd == "clear" and not args:
+        clear()
+    elif cmd == "apparmor" and len(args) == 1:
+        apparmor(args[0])
+    elif cmd == "stock-squid" and not args:
+        stock_squid()
+    else:
+        raise SystemExit(__doc__.split("\n\n")[1])
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

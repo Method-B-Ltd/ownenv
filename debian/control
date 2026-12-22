@@ -1,0 +1,95 @@
+Source: ownenv
+Section: admin
+Priority: optional
+Maintainer: Michael Mulqueen <mike@method-b.uk>
+Build-Depends:
+ debhelper-compat (= 13),
+ dh-python,
+ pybuild-plugin-pyproject,
+ python3-all,
+ python3-hatchling,
+ cargo (>= 1.78),
+ rustc (>= 1.78),
+ libcap-ng-dev,
+ libseccomp-dev,
+ pkgconf,
+Standards-Version: 4.7.2
+Rules-Requires-Root: no
+
+Package: ownenv
+Architecture: any
+Depends:
+ ${python3:Depends},
+ python3 (>= 3.11),
+ ${shlibs:Depends},
+ ${misc:Depends},
+ dosfstools,
+ mtools,
+ qemu-utils,
+ ownenv-cloud-hypervisor (= ${binary:Version}),
+ ownenv-virtiofsd (= ${binary:Version}),
+ ownenv-mitmproxy,
+ ownenv-cache (= ${binary:Version}),
+ ownenv-proxy (= ${source:Version}),
+Description: sandboxed Cloud Hypervisor VMs for coding agents
+ Runs a coding agent in an unprivileged virtual machine with no network
+ interface. Egress passes through an allowlisting HTTP(S) proxy on the host,
+ and project trees are shared with host-enforced read-only and hidden paths.
+ Package downloads go through a shared host cache, and exposed dev servers are
+ reachable over HTTPS via a per-user reverse proxy.
+ .
+ Restricted to members of the ownenv group.
+
+Package: ownenv-virtiofsd
+Architecture: any
+Depends:
+ ${shlibs:Depends},
+ ${misc:Depends},
+Recommends:
+ ownenv,
+Description: virtiofsd with ownenv's read-only and hidden path rules
+ Patched virtiofsd enforcing read-only and hidden path rules on the host,
+ installed under /usr/lib/ownenv so it does not conflict with distro virtiofsd.
+
+Package: ownenv-cloud-hypervisor
+Architecture: any
+Depends:
+ ${shlibs:Depends},
+ ${misc:Depends},
+Recommends:
+ ownenv,
+Description: Cloud Hypervisor VMM and CLOUDHV firmware for ownenv
+ Pinned upstream Cloud Hypervisor binary and Debian cloudhv-efi UEFI firmware
+ installed under /usr/lib/ownenv.
+
+Package: ownenv-proxy
+Architecture: all
+Depends:
+ ${misc:Depends},
+ python3 (>= 3.11),
+ nginx,
+ nftables (>= 1.0.8),
+ systemd (>= 249),
+Recommends:
+ ownenv,
+ polkitd,
+Description: shared per-user HTTPS reverse proxy for ownenv projects
+ Routes shared https:// test hostnames to each local user's own nginx instance
+ by connecting socket UID via nftables. See /usr/share/doc/ownenv-proxy/README.md.
+
+Package: ownenv-cache
+Architecture: any
+Depends:
+ ${shlibs:Depends},
+ ${misc:Depends},
+ python3 (>= 3.11),
+ squid-openssl (>= 7),
+ nftables (>= 1.0.8),
+ systemd (>= 249),
+Recommends:
+ ownenv,
+ apparmor,
+Description: shared package-download cache for ownenv sandboxes
+ Hardened loopback Squid caching anonymous package downloads for all ownenv
+ group members, confined with systemd hardening, nftables, and AppArmor.
+ See /usr/share/doc/ownenv-cache/README.md.

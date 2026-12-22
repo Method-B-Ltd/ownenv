@@ -1,0 +1,8 @@
+description = "Linux kernel git trees, release tarballs, lore archives, and Ubuntu mainline builds"
+allow = [
+    "git.kernel.org",
+    "cdn.kernel.org",
+    "mirrors.edge.kernel.org",
+    "lore.kernel.org",
+    "kernel.ubuntu.com",
+]

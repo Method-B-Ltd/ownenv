@@ -1,0 +1,7 @@
+description = "Nix binary cache and release channels"
+allow = [
+    "*.nixos.org",
+]
+cacheable_hosts = [
+    "cache.nixos.org",
+]

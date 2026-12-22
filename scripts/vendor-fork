@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Reconstruct a vendored repo from a pinned commit and optional patch:
+#   vendor-fork [--force] [--no-git] SOURCE COMMIT PATCH DEST
+# Empty PATCH skips patching. --no-git strips .git from DEST.
+set -euo pipefail
+
+force= nogit=
+while [ $# -gt 0 ]; do
+	case $1 in
+		--force) force=1; shift ;;
+		--no-git) nogit=1; shift ;;
+		--) shift; break ;;
+		-*) echo "vendor-fork: unknown option $1" >&2; exit 2 ;;
+		*) break ;;
+	esac
+done
+if [ $# -ne 4 ]; then
+	echo "usage: vendor-fork [--force] [--no-git] SOURCE COMMIT PATCH DEST" >&2
+	exit 2
+fi
+source=$1 commit=$2 patch=${3:+$(realpath "$3")} dest=$4
+[ ! -d "$source" ] || source=$(realpath "$source")
+
+if [ -e "$dest" ]; then
+	if [ -n "$force" ]; then
+		rm -rf "$dest"
+	else
+		echo "$dest already exists; pass --force to replace it" >&2
+		exit 1
+	fi
+fi
+
+# Assemble outside DEST so failures leave nothing partial and --no-git works
+# even when DEST is under a .git-readonly workspace.
+mkdir -p "$(dirname "$dest")"
+work=$(mktemp -d)
+chmod 755 "$work"
+trap 'rm -rf "$work"' EXIT
+
+git init -q "$work"
+git -C "$work" fetch -q --depth 1 "$source" "$commit"
+git -C "$work" checkout -q FETCH_HEAD
+[ -z "$patch" ] || git -C "$work" apply "$patch"
+if [ -z "$nogit" ]; then
+	git -C "$work" remote add origin "$source"
+else
+	rm -rf "$work/.git"
+fi
+mv "$work" "$dest"
+echo "vendored $dest at $commit from $source${patch:+, patched}"

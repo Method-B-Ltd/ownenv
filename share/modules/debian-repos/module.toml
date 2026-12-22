@@ -1,0 +1,9 @@
+description = "Debian package archives (for Debian guests or Debian-based containers)"
+allow = [
+    "*.deb.debian.org",
+    "security.debian.org",
+]
+cacheable_hosts = [
+    ".deb.debian.org",
+    "security.debian.org",
+]

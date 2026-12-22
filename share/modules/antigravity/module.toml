@@ -1,0 +1,61 @@
+description = "Google Antigravity CLI (agy) with synced auth state"
+# Single-region `*-aiplatform.googleapis.com` prefix globs are not supported;
+# add `<region>-aiplatform.googleapis.com` explicitly per project if needed.
+allow = [
+    "accounts.google.com",
+    "oauth2.googleapis.com",
+    "auth.cloud.google",
+    "sts.googleapis.com",
+    "antigravity.google",
+    "businessaicode.googleapis.com",
+    "businessaicode.us.rep.googleapis.com",
+    "businessaicode.eu.rep.googleapis.com",
+    "businessaicode.mtls.googleapis.com",
+    "aiplatform.googleapis.com",
+    "aiplatform.us.rep.googleapis.com",
+    "aiplatform.eu.rep.googleapis.com",
+    "aiplatform.mtls.googleapis.com",
+    "discoveryengine.googleapis.com",
+    "us-discoveryengine.googleapis.com",
+    "eu-discoveryengine.googleapis.com",
+    "discoveryengine.mtls.googleapis.com",
+    "us-discoveryengine.mtls.googleapis.com",
+    "eu-discoveryengine.mtls.googleapis.com",
+    "cloudcode-pa.googleapis.com",
+    "cloudresourcemanager.googleapis.com",
+    "www.googleapis.com",
+    "daily-cloudcode-pa.googleapis.com",
+    "aicode.googleapis.com",
+    "antigravity-hub-auto-updater-974169037036.us-central1.run.app",
+    "antigravity-cli-auto-updater-974169037036.us-central1.run.app",
+]
+build_allow = [
+    "storage.googleapis.com",
+]
+
+# Antigravity keeps SQLite WAL DBs under ~/.gemini/antigravity-cli/, which
+# cannot be shared across concurrent VMs over virtiofs. Keep ~/.gemini
+# per-project, sync auth/settings files on the host, and overlay ~/.gemini/config.
+[[mounts]]
+tag = "st-gemini"
+kind = "state"
+host = "gemini"
+guest = "$HOME/.gemini"
+scope = "per-project"
+shared_host = "gemini-shared"
+sync_files = [
+    "antigravity-unified-session",
+    "antigravity-cli/antigravity-oauth-token-unified",
+    "antigravity-cli/antigravity-oauth-token",
+    "antigravity-cli/settings.json",
+    ".xdg-antigravity/credential-user-scope",
+]
+binds = [
+    { src = ".xdg-antigravity", dst = "$HOME/.config/antigravity", mode = "0700" },
+]
+
+[[mounts]]
+tag = "st-gemini-cfg"
+kind = "state"
+host = "gemini-config"
+guest = "$HOME/.gemini/config"

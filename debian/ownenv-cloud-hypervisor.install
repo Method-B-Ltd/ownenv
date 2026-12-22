@@ -1,0 +1,2 @@
+cloud-hypervisor/vendor/cloud-hypervisor/target/release/cloud-hypervisor usr/lib/ownenv/
+cloudhv/CLOUDHV.fd usr/lib/ownenv/

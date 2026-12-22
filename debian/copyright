@@ -1,0 +1,129 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: ownenv
+
+Files: *
+Copyright: 2026 Method B Ltd
+License: GPL-3+
+
+Files: virtiofsd/vendor/virtiofsd/*
+Copyright: The virtiofsd authors
+           2017 The Chromium OS Authors
+License: Apache-2.0 and BSD-3-clause
+Comment: virtio-fs/virtiofsd at virtiofsd/patches/UPSTREAM_COMMIT, with
+ virtiofsd/patches/0001-*.patch applied. The patch is distributed under the
+ same licences as the code it modifies.
+ Deliberately not relicensed, so it can be offered upstream.
+
+Files: cloud-hypervisor/vendor/cloud-hypervisor/*
+Copyright: The Cloud Hypervisor authors
+License: Apache-2.0 and BSD-3-clause
+Comment: Unmodified upstream cloud-hypervisor/cloud-hypervisor at
+ cloud-hypervisor/patches/UPSTREAM_COMMIT, vendored by debian/build-deb.
+
+Files: cloudhv/CLOUDHV.fd
+Copyright: The TianoCore EDK II contributors
+License: BSD-2-clause-Patent
+Comment: Extracted from Debian's pinned cloudhv-efi-x86-64 package
+ (cloudhv/DEBIAN_VERSION) by debian/build-deb.
+
+Files: debian/cargo-vendor/*
+Copyright: The authors of each crate
+License: various
+Comment: Rust crates vendored by debian/build-deb so the package builds
+ offline. Each crate's directory carries its Cargo.toml `license` field and
+ its licence files; all are free software licences (MIT, Apache-2.0,
+ BSD-3-Clause and similar). debian/cargo-vendor/LICENSES lists them.
+
+License: various
+ The vendored crates' own licences, each recorded in the crate's Cargo.toml and
+ licence files and summarised in debian/cargo-vendor/LICENSES.
+
+License: GPL-3+
+ This program is free software: you can redistribute it and/or modify it
+ under the terms of the GNU General Public License as published by the Free
+ Software Foundation, either version 3 of the License, or (at your option) any
+ later version.
+ .
+ This program is distributed in the hope that it will be useful, but WITHOUT
+ ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+ FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
+ .
+ On Debian systems, the complete text of the GNU General Public License
+ version 3 can be found in /usr/share/common-licenses/GPL-3.
+
+License: Apache-2.0
+ On Debian systems, the complete text of the Apache License, Version 2.0 can
+ be found in /usr/share/common-licenses/Apache-2.0.
+
+License: BSD-2-clause-Patent
+ Redistribution and use in source and binary forms, with or without
+ modification, are permitted provided that the following conditions are met:
+ .
+ 1. Redistributions of source code must retain the above copyright notice,
+    this list of conditions and the following disclaimer.
+ .
+ 2. Redistributions in binary form must reproduce the above copyright notice,
+    this list of conditions and the following disclaimer in the documentation
+    and/or other materials provided with the distribution.
+ .
+ Subject to the terms and conditions of this licence, each copyright holder
+ and contributor hereby grants to those receiving rights under this licence
+ a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+ (except for failure to satisfy the conditions of this licence) patent
+ licence to make, have made, use, offer to sell, sell, import, and otherwise
+ transfer this software, where such licence applies only to those patent
+ claims, already acquired or hereafter acquired, licensable by such copyright
+ holder or contributor that are necessarily infringed by:
+ .
+ (a) their Contribution(s) (the licensed copyrights of copyright holders and
+     non-copyrightable additions of contributors, in source or binary form)
+     alone; or
+ .
+ (b) combination of their Contribution(s) with the work of authorship to
+     which such Contribution(s) was added by such copyright holder or
+     contributor, if, at the time the Contribution(s) is added, such addition
+     causes such combination to be necessarily infringed. The patent licence
+     shall not apply to any other combinations which include the Contribution.
+ .
+ DISCLAIMER
+ .
+ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
+ LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+ POSSIBILITY OF SUCH DAMAGE.
+
+License: BSD-3-clause
+ Copyright 2017 The ChromiumOS Authors
+ .
+ Redistribution and use in source and binary forms, with or without
+ modification, are permitted provided that the following conditions are
+ met:
+ .
+    * Redistributions of source code must retain the above copyright
+ notice, this list of conditions and the following disclaimer.
+    * Redistributions in binary form must reproduce the above
+ copyright notice, this list of conditions and the following disclaimer
+ in the documentation and/or other materials provided with the
+ distribution.
+    * Neither the name of Google Inc. nor the names of its
+ contributors may be used to endorse or promote products derived from
+ this software without specific prior written permission.
+ .
+ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+ A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+ OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+ LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.

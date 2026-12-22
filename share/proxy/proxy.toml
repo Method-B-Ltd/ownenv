@@ -1,0 +1,18 @@
+# ownenv shared reverse proxy: machine-wide settings. Root-owned; users never
+# edit this. Installed to /etc/ownenv/proxy.toml.
+
+# The one address every user's hostnames resolve to, in public DNS or
+# /etc/hosts. Connections to it are routed to the connecting user's own proxy.
+# Must be in 127.1.0.0/16.
+front = "127.1.0.1"
+
+# Which names users may serve at all: a project's hostname is served only if
+# one of these certificates covers it. Files are plain names inside
+# /etc/ownenv/proxy/certs (root-only, mode 0700); a certbot deploy hook that
+# copies renewed files there should then run:
+#   systemctl restart 'ownenv-proxy@*'
+#
+# [[certificate]]
+# names = ["*.test.example.com"]
+# cert = "fullchain.pem"
+# key = "privkey.pem"

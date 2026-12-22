@@ -1,0 +1,29 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: ownenv-mitmproxy
+
+Files: *
+Copyright: 2026 Method B Ltd
+License: GPL-3+
+
+Files: wheels/*
+Copyright: Aldo Cortesi, Maximilian Hils and the mitmproxy contributors
+           Nathaniel J. Smith and the h11 contributors
+           2022 Fabio Valentini and Maximilian Hils (mitmproxy-rs, mitmproxy-linux)
+License: various
+Comment: The bundled packages -- mitmproxy, mitmproxy-rs, mitmproxy-linux and
+ h11 -- as published on PyPI at the versions and hashes pinned in
+ requirements.txt. Each is installed with its licence files in its .dist-info
+ directory under /usr/lib/ownenv-mitmproxy/site, and
+ /usr/share/doc/ownenv-mitmproxy/LICENSES lists them. All are MIT licensed.
+
+License: various
+ The bundled distributions' own licences; see the comment above.
+
+License: GPL-3+
+ This program is free software: you can redistribute it and/or modify it
+ under the terms of the GNU General Public License as published by the Free
+ Software Foundation, either version 3 of the License, or (at your option) any
+ later version.
+ .
+ On Debian systems, the complete text of the GNU General Public License
+ version 3 can be found in /usr/share/common-licenses/GPL-3.

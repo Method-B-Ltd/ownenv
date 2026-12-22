@@ -1,0 +1,12 @@
+description = "Ubuntu package archives and changelogs"
+allow = [
+    "archive.ubuntu.com",
+    "security.ubuntu.com",
+    "ports.ubuntu.com",
+    "changelogs.ubuntu.com",
+]
+cacheable_hosts = [
+    ".archive.ubuntu.com",
+    "security.ubuntu.com",
+    "ports.ubuntu.com",
+]

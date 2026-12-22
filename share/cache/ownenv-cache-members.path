@@ -1,0 +1,22 @@
+[Unit]
+Description=Watch who may use the ownenv package cache (the ownenv group)
+Documentation=file:///usr/share/doc/ownenv-cache/README.md
+# Started by the cache (its Wants=) and stopped with it: while the cache is
+# down there is nothing to update, and its next start syncs anyway.
+PartOf=ownenv-cache.service
+
+[Path]
+# The group's members are in /etc/group; users whose primary group it is, in
+# /etc/passwd. The shadow tools replace each file by rename, which PathChanged=
+# sees. Any change fires, most of them unrelated (another group, a new system
+# user): ownenv-cache-members.service works out whether the cache's clients
+# changed, and reloads the cache only if they did.
+PathChanged=/etc/group
+PathChanged=/etc/passwd
+Unit=ownenv-cache-members.service
+# No trigger limit. The default (200 in 2 s) puts the path unit into a failed
+# state that stops watching until the cache restarts, so a script that adds
+# many users at once would silently leave every later change unsynced. A
+# trigger costs PID 1 one job merge while the service runs -- the service
+# coalesces the burst itself, so nothing here can turn into a reload storm.
+TriggerLimitIntervalSec=0

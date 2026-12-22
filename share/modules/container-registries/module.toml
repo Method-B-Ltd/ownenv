@@ -1,0 +1,15 @@
+description = "Common container image registries (Docker Hub, GHCR, Quay, k8s, MCR, ECR)"
+allow = [
+    "registry-1.docker.io",
+    "auth.docker.io",
+    "index.docker.io",
+    "production.cloudflare.docker.com",
+    "production.cloudfront.docker.com",
+    "ghcr.io",
+    "pkg-containers.githubusercontent.com",
+    "quay.io",
+    "registry.k8s.io",
+    "mcr.microsoft.com",
+    "*.data.mcr.microsoft.com",
+    "public.ecr.aws",
+]

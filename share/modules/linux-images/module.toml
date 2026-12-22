@@ -1,0 +1,8 @@
+description = "Ubuntu, Debian, and LinuxContainers VM/container image servers"
+allow = [
+    "cloud-images.ubuntu.com",
+    "*.images.linuxcontainers.org",
+    "cloud.debian.org",
+    "cdimage.debian.org",
+    "*.ftp.acc.umu.se",
+]

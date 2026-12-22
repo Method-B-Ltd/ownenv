@@ -1,0 +1,41 @@
+#!/usr/bin/make -f
+# Installs the bundled wheels mitmproxy/build-deb downloaded, offline and
+# hash-checked; everything else mitmproxy needs is Ubuntu's (debian/deps.py).
+
+DEST := $(CURDIR)/debian/ownenv-mitmproxy
+SITE := /usr/lib/ownenv-mitmproxy/site
+
+%:
+	dh $@
+
+override_dh_auto_build:
+
+override_dh_auto_install:
+	# --no-deps: requirements.txt is the whole bundle, and pip must not go
+	# looking for the rest, which Depends provides.
+	python3 -m pip install --no-index --find-links wheels --only-binary=:all: \
+	    --require-hashes --no-deps -r requirements.txt --no-compile \
+	    --no-warn-script-location --disable-pip-version-check --target $(DEST)$(SITE)
+	# pip's own entry-point scripts name the build directory; the launcher
+	# below replaces the one that is used.
+	rm -rf $(DEST)$(SITE)/bin
+	# Library code, not commands.
+	find $(DEST)$(SITE) -name '*.py' -perm /111 -exec chmod a-x {} +
+	# The versions this release of Ubuntu supplies must be ones mitmproxy
+	# accepts, and it must actually start against them. -B: the import must not
+	# leave bytecode in the package; postinst compiles it.
+	python3 debian/deps.py $(DEST)$(SITE) check
+	python3 -I -B -c 'import sys; sys.path.insert(0, "$(DEST)$(SITE)"); \
+	    import mitmproxy.tools.main, mitmproxy_rs, mitmproxy.addons'
+	install -D -m 0755 debian/mitmdump.in $(DEST)/usr/lib/ownenv-mitmproxy/bin/mitmdump
+	mkdir -p $(DEST)/usr/lib/ownenv
+	ln -s ../ownenv-mitmproxy/bin/mitmdump $(DEST)/usr/lib/ownenv/mitmdump
+	mkdir -p $(DEST)/usr/share/doc/ownenv-mitmproxy
+	python3 debian/licences.py $(DEST)$(SITE) > $(DEST)/usr/share/doc/ownenv-mitmproxy/LICENSES
+	python3 debian/deps.py $(DEST)$(SITE) substvar >> debian/ownenv-mitmproxy.substvars
+
+# The compiled extensions ship without debug info.
+override_dh_strip:
+	dh_strip --no-automatic-dbgsym
+
+override_dh_dwz:

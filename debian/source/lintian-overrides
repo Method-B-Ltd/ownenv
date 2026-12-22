@@ -1,0 +1,3 @@
+# Cargo checksums every file of a vendored crate, including the Cargo.toml.orig
+# that `cargo package` leaves; it is not a failed patch.
+ownenv source: source-contains-patch-failure-file [debian/cargo-vendor/*/Cargo.toml.orig]

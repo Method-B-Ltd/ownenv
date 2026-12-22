@@ -1,0 +1,15 @@
+h11==0.16.0 \
+    --hash=sha256:4e35b956cf45792e4caa5885e69fba00bdbc6ffafbfa020300e549b208ee5ff1 \
+    --hash=sha256:63cf8bbe7522de3bf65932fda1d9c2772064ffb3dae62d55932da54b31cb6c86
+mitmproxy==12.3.1 \
+    --hash=sha256:87afb808ac8d55383dbe6aa30eadeb0fedaeffd26210e7e23c25c9cd43bdb36a
+mitmproxy-linux==0.12.15 ; sys_platform == 'linux' \
+    --hash=sha256:438615c3eaaa7a84b75ede3fccacdac1df31584746e6f3d58678d5883f06c1c2 \
+    --hash=sha256:59e54f1ab8952530333c91b484fad16a3ad4ade35473929d30ca68d6a9267a27 \
+    --hash=sha256:b5b1c277980ba37de4af21da19fd67466e0ebdefba7c0c325d6c9d48c32a94f8
+mitmproxy-rs==0.12.15 \
+    --hash=sha256:071ac37c407b70caec118ec9e6cb110e7d6b53c5aafcba48d23f74696ae9ae6c \
+    --hash=sha256:ab86330c966305aa7ead1692456bc41ec871a741dda1920d53b1abd0e9d54689 \
+    --hash=sha256:bf7e78f263f3151a73e190db4aeb68b5972fd3ae39bbf870945383293640f579 \
+    --hash=sha256:dfb364abc722a0c55099047fcdc2987c44d496ea7f5ae199a238268de1b09d15 \
+    --hash=sha256:f1e7e3273a4ba25289a8060e2c7b2bca16d0cd59a25f0b61ca94be7938e88327

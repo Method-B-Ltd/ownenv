@@ -1,0 +1,5 @@
+description = "Common CLI utilities (just, ripgrep, fd, tree, jq, less, tmux)"
+
+[packages]
+apt = ["just", "ripgrep", "fd-find", "tree", "jq", "less", "tmux"]
+nix = ["just", "ripgrep", "fd", "tree", "jq", "less", "tmux"]

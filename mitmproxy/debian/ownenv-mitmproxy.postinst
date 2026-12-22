@@ -1,0 +1,12 @@
+#!/bin/sh
+set -e
+
+# Bytecode is compiled here rather than shipped, so it always matches the
+# interpreter actually installed. The directory is root-owned, so nothing could
+# write it at run time and every mitmdump start would recompile in memory.
+if [ "$1" = configure ]; then
+    python3 -m compileall -q /usr/lib/ownenv-mitmproxy/site >/dev/null 2>&1 || true
+fi
+
+#DEBHELPER#
+exit 0

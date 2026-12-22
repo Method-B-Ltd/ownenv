@@ -1,0 +1,9 @@
+description = "Local llamadillo OpenAI-compatible server over vsock"
+
+[services.llamadillo]
+connect = "unix:/run/llamadillo/llama.sock"
+guest_port = 8081
+
+[env]
+OPENAI_BASE_URL = "http://127.0.0.1:8081/v1"
+OPENAI_API_KEY = "llama"

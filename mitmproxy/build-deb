@@ -1,0 +1,38 @@
+#!/bin/sh
+# Build ownenv-mitmproxy: download the pinned wheels, then build offline.
+#
+#   mitmproxy/build-deb              # unsigned source + binary packages, in dist/
+#
+# Arguments are passed to dpkg-buildpackage (default: -us -uc). The wheels are
+# for this machine's architecture and its default python3, which is what the
+# package then depends on: build on the release you are packaging for.
+#
+# Like debian/build-deb, the tree is HEAD's mitmproxy/ from `git archive`, not
+# the working tree: uncommitted changes are not built.
+set -eu
+
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/.." && pwd)
+commit=$(git -C "$repo" rev-parse --verify HEAD^{commit})
+changelog=$(mktemp)
+git -C "$repo" show "$commit:mitmproxy/debian/changelog" > "$changelog"
+version=$(dpkg-parsechangelog -l "$changelog" -S Version)
+rm -f "$changelog"
+tree=$repo/dist/ownenv-mitmproxy-$version
+
+rm -rf "$tree"
+rm -f "$repo"/dist/ownenv-mitmproxy_*
+mkdir -p "$tree"
+git -C "$repo" archive "$commit" mitmproxy | tar -xf - -C "$tree" --strip-components=1
+"$repo/debian/dev-version" "$repo" "$commit" "$tree/debian/changelog"
+
+# Only wheels, and only files whose hashes requirements.txt pins: nothing is
+# built from an sdist, and nothing unpinned can get in.
+python3 -m pip download --only-binary=:all: --require-hashes --no-deps \
+    --disable-pip-version-check -q -r "$tree/requirements.txt" -d "$tree/wheels"
+echo "build-deb: $(ls "$tree/wheels" | wc -l) wheels downloaded"
+
+cd "$tree"
+[ $# -gt 0 ] || set -- -us -uc
+dpkg-buildpackage "$@"
+echo "build-deb: output in $repo/dist"

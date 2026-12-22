@@ -1,0 +1,19 @@
+[Unit]
+Description=Keep ownenv's per-user proxy routing in place
+# The nftables table that routes each user to their own proxy is also the only
+# thing stopping one user reaching another's. A ruleset reload deletes it
+# (Debian's /etc/nftables.conf starts with `flush ruleset`); this puts it back
+# at once, or stops every proxy instance if it cannot.
+After=nftables.service
+# Never give up restarting: while it is down, a ruleset reload leaves back ends open.
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+ExecStart=/usr/libexec/ownenv/ownenv-proxy-helper guard
+Restart=always
+RestartSec=1
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,24 @@
+description = "Node.js, npm, and pnpm with shared host store"
+allow = [
+    "registry.npmjs.org",
+    "get.pnpm.io",
+]
+cacheable_hosts = [
+    "registry.npmjs.org",
+    "registry.yarnpkg.com",
+]
+local = ["node_modules"]
+
+[packages]
+apt = ["nodejs", "npm"]
+nix = ["nodejs", "pnpm"]
+
+[env]
+npm_config_store_dir = "/var/cache/ownenv/pnpm"
+NODE_EXTRA_CA_CERTS = "/etc/ssl/certs/ca-certificates.crt"
+
+[[mounts]]
+tag = "st-pnpm"
+kind = "cache"
+host = "pnpm-store"
+guest = "/var/cache/ownenv/pnpm"

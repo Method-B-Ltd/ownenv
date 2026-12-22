@@ -1,0 +1,16 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = configure ]; then
+    install -d -o root -g root -m 0700 /etc/ownenv/proxy/certs
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl try-restart 'ownenv-proxy@*.service' >/dev/null 2>&1 || true
+        if [ -z "${2:-}" ]; then
+            /usr/libexec/ownenv/disable-stock-nginx || true
+        fi
+    fi
+fi
+
+#DEBHELPER#
+exit 0

@@ -1,0 +1,11 @@
+#!/bin/sh
+set -e
+
+# Instances of a template unit are not stopped by debhelper. Stop them while the
+# helper still exists, so each one removes its own route on the way down.
+if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+    systemctl stop 'ownenv-proxy@*.service' >/dev/null 2>&1 || true
+fi
+
+#DEBHELPER#
+exit 0

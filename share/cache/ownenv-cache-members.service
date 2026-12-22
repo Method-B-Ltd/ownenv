@@ -1,0 +1,44 @@
+[Unit]
+Description=Reload the ownenv package cache if its clients changed
+Documentation=file:///usr/share/doc/ownenv-cache/README.md
+# Never refused for starting too often: a start-limit hit here would also fail
+# ownenv-cache-members.path, which would then stop watching. Starts cannot
+# storm anyway -- triggers that arrive while this runs merge into the running
+# start, and the helper settles and re-checks before it returns (see
+# `members-changed` in ownenv-cache-helper).
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+# Root, like the cache's own ExecReload=+: it reads the group database and
+# asks systemd for the reload. It never restarts the cache, and does nothing
+# to a cache that is not running (its next start syncs).
+ExecStart=/usr/libexec/ownenv/ownenv-cache-helper members-changed
+TimeoutStartSec=2min
+# It reads /etc/group, /etc/passwd and the names in a root-owned directory,
+# and talks to systemd over its unix socket: no capability is needed for any
+# of that (root owns what it reads; systemd checks the peer's uid), and no
+# network, so it gets neither.
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+PrivateNetwork=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources

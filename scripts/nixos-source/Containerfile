@@ -1,0 +1,48 @@
+# Build a NixOS hybrid (UEFI + BIOS) cloud-init source qcow2 for
+# `ownenv build nixos` in a single `podman build` step.
+#
+#   podman build \
+#     --device /dev/kvm --group-add keep-groups \
+#     -o type=local,dest="$HOME/.local/share/ownenv/ch/base/nixos-source" \
+#     scripts/nixos-source
+#
+# Override the nixpkgs branch with `--build-arg CHANNEL=nixos-25.11` (default:
+# `nixos-26.05`). --device /dev/kvm --group-add keep-groups passes KVM into
+# rootless Podman for make-disk-image (without it, QEMU falls back to slow
+# software emulation). Output: .../nixos-source/base.qcow2.
+
+FROM docker.io/nixos/nix:latest AS build
+
+ARG CHANNEL=nixos-26.05
+
+RUN mkdir -p /etc/nix && printf '%s\n' \
+    'sandbox = false' \
+    'filter-syscalls = false' \
+    'max-jobs = auto' \
+    'cores = 0' \
+    >> /etc/nix/nix.conf
+
+RUN set -eu; \
+    work=/work/nixpkgs; \
+    mkdir -p "$work" /out; \
+    git init -q "$work"; \
+    git -C "$work" remote add origin https://github.com/NixOS/nixpkgs.git; \
+    git -C "$work" fetch --depth=1 origin "$CHANNEL"; \
+    git -C "$work" checkout -q FETCH_HEAD; \
+    result=$(nix-build --no-out-link -E " \
+      (import $work/nixos/lib/eval-config.nix { \
+        system = \"x86_64-linux\"; \
+        modules = [ \
+          $work/nixos/modules/virtualisation/proxmox-image.nix \
+          { proxmox.partitionTableType = \"hybrid\"; } \
+        ]; \
+      }).config.system.build.cloudImage \
+    "); \
+    src=$(find "$result" -maxdepth 2 -type f \( -name '*.img' -o -name '*.raw' -o -name '*.qcow2' \) | head -n 1); \
+    [ -n "$src" ] || { echo "no disk image found in $result" >&2; exit 1; }; \
+    qemu=$(nix-build --no-out-link "$work" -A qemu_kvm); \
+    "$qemu/bin/qemu-img" convert -O qcow2 "$src" /out/base.qcow2; \
+    ls -lh /out/base.qcow2
+
+FROM scratch
+COPY --from=build /out/base.qcow2 /base.qcow2

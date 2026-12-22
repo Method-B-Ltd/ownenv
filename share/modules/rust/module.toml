@@ -1,0 +1,15 @@
+description = "Rust compiler and Cargo"
+requires = ["build-tools"]
+allow = [
+    "index.crates.io",
+    "static.crates.io",
+    "crates.io",
+]
+cacheable_hosts = [
+    "index.crates.io",
+    "static.crates.io",
+]
+
+[packages]
+apt = ["rustc", "cargo"]
+nix = ["rustc", "cargo"]

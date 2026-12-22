@@ -1,0 +1,15 @@
+# Static by requirement, not by preference.
+#
+# This binary is the guest runtime: it is pushed into a VM built from whatever
+# base image a template chose, and it has to run *before* that image has been
+# provisioned -- it is how the image reaches the network to provision itself. So
+# it may assume a Linux kernel and nothing else: no interpreter, no loader
+# path, no libc version.
+#
+# crt-static on the gnu target gives a static-pie. The usual objection to
+# statically linking glibc is NSS -- getaddrinfo and getpwnam dlopen their
+# backends, and a static binary has no loader to do it with. Neither is reached
+# here: listen addresses are parsed as literal IPs specifically so that
+# getaddrinfo is never called, and nothing looks up a user.
+[build]
+rustflags = ["-C", "target-feature=+crt-static"]

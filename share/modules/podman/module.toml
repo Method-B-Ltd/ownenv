@@ -1,0 +1,6 @@
+description = "Rootless Podman container runtime"
+requires = ["container-registries"]
+
+[packages]
+apt = ["podman", "uidmap", "passt", "catatonit", "aardvark-dns", "podman-compose"]
+nix = ["podman-compose"]

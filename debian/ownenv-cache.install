@@ -1,0 +1,11 @@
+share/cache/squid.conf usr/share/ownenv/cache/
+share/cache/ownenv-cache.nft usr/share/ownenv/cache/
+share/cache/apparmor-ownenv-cache usr/share/ownenv/cache/
+share/cache/ownenv-cache-helper usr/libexec/ownenv/
+debian/generated/ownenv-cache-watchdog usr/libexec/ownenv/
+share/cache/ownenv-cache.service usr/lib/systemd/system/
+share/cache/ownenv-cache-guard.service usr/lib/systemd/system/
+share/cache/ownenv-cache-members.path usr/lib/systemd/system/
+share/cache/ownenv-cache-members.service usr/lib/systemd/system/
+share/cache/etc/storage.conf etc/ownenv-cache/
+share/cache/etc/conf.d/00-local.conf etc/ownenv-cache/conf.d/

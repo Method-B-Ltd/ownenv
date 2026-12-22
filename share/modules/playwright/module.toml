@@ -1,0 +1,7 @@
+description = "Playwright and Chrome-for-Testing browser download CDNs"
+allow = [
+    "cdn.playwright.dev",
+    "playwright.azureedge.net",
+    "playwright.download.prss.microsoft.com",
+    "googlechromelabs.github.io",
+]

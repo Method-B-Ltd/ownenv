@@ -1,0 +1,69 @@
+#!/bin/sh
+# Assemble a self-contained source tree from a commit and build the packages.
+#   debian/build-deb [--rev <commit>] [dpkg-buildpackage args...]
+set -eu
+
+src=$(cd "$(dirname "$0")/.." && pwd)
+rev=HEAD
+if [ "${1:-}" = --rev ]; then
+    rev=${2:?--rev needs a commit}
+    shift 2
+fi
+commit=$(git -C "$src" rev-parse --verify "$rev^{commit}")
+if [ -n "$(git -C "$src" status --porcelain --untracked-files=no)" ]; then
+    echo "build-deb: note: uncommitted changes are not included; building $rev ($commit)" >&2
+fi
+
+changelog=$(mktemp)
+git -C "$src" show "$commit:debian/changelog" > "$changelog"
+version=$(dpkg-parsechangelog -l "$changelog" -S Version)
+rm -f "$changelog"
+tree=$src/dist/ownenv-$version
+
+rm -rf "$tree"
+for pkg in ownenv ownenv-virtiofsd ownenv-cloud-hypervisor ownenv-proxy ownenv-cache; do
+    rm -f "$src/dist/${pkg}_"* "$src/dist/${pkg}-dbgsym_"*
+done
+mkdir -p "$tree"
+git -C "$src" archive "$commit" | tar -xf - -C "$tree"
+"$src/debian/dev-version" "$src" "$commit" "$tree/debian/changelog"
+
+fork() {
+    dir=$1
+    var() { sed -n "s/^$1=//p" "$tree/$dir/vendor.sh"; }
+    upstream=$(var UPSTREAM) patch=$(var PATCH) dest=$(var DEST)
+    pinned=$(tr -d '[:space:]' < "$tree/$dir/patches/UPSTREAM_COMMIT")
+    from=$upstream
+    if git -C "$src/$dir/$dest" cat-file -e "$pinned^{commit}" 2>/dev/null; then
+        from=$src/$dir/$dest
+    fi
+    patcharg=""
+    [ -z "$patch" ] || patcharg="$tree/$dir/$patch"
+    "$tree/scripts/vendor-fork" --no-git "$from" "$pinned" "$patcharg" "$tree/$dir/$dest"
+}
+fork virtiofsd
+fork cloud-hypervisor
+"$tree/cloudhv/vendor.sh" --force
+
+cd "$tree"
+cargo vendor --locked --versioned-dirs \
+    --manifest-path guest/Cargo.toml \
+    --sync virtiofsd/vendor/virtiofsd/Cargo.toml \
+    --sync cloud-hypervisor/vendor/cloud-hypervisor/Cargo.toml \
+    debian/cargo-vendor > debian/cargo-vendor.toml
+python3 - <<'PY'
+import pathlib, tomllib
+root = pathlib.Path("debian/cargo-vendor")
+rows = []
+for d in sorted(root.iterdir()):
+    if (d / "Cargo.toml").is_file():
+        pkg = tomllib.loads((d / "Cargo.toml").read_text()).get("package", {})
+        lic = pkg.get("license") or f"see {pkg.get('license-file', 'its licence files')}"
+        rows.append(f"{d.name}: {lic}")
+(root / "LICENSES").write_text("\n".join(rows) + "\n")
+print(f"build-deb: vendored {len(rows)} crates")
+PY
+
+[ $# -gt 0 ] || set -- -us -uc
+dpkg-buildpackage "$@"
+echo "build-deb: output in $src/dist"

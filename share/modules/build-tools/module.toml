@@ -1,0 +1,5 @@
+description = "C/C++ compiler toolchain, pkg-config, and OpenSSL headers"
+
+[packages]
+apt = ["build-essential", "pkg-config", "libssl-dev"]
+nix = ["gcc", "gnumake", "pkg-config", "openssl"]

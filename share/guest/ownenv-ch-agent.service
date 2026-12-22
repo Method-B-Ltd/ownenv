@@ -1,0 +1,16 @@
+[Unit]
+Description=ownenv guest agent (Cloud Hypervisor backend)
+After=multi-user.target
+Wants=multi-user.target
+
+[Service]
+ExecStart=/usr/local/lib/ownenv/ownenv-guest agent
+Restart=always
+RestartSec=1
+# Access control is DAC on the host's 0700 vsock socket; no RestrictAddressFamilies
+# because exec'd child processes inherit it.
+User=root
+NoNewPrivileges=no
+
+[Install]
+WantedBy=multi-user.target

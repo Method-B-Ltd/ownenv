@@ -1,0 +1,6 @@
+# The mitmproxy ownenv-mitmproxy packages. Edit this, then run ./update.sh to
+# regenerate requirements.txt, then bump debian/changelog.
+#
+# 12.3.1 is the version ownenv's egress addon (share/mitm/allowlist.py) was
+# tested against, including tls_clienthello passthrough.
+mitmproxy==12.3.1

@@ -1,0 +1,21 @@
+# NixOS base image template.
+#
+# Source image: nixpkgs `proxmoxCloudImageHybrid` (GPT + UEFI ESP + cloud-init +
+# pre-materialised release channel), converted to qcow2 and placed at
+# `<XDG_DATA_HOME>/ownenv/ch/base/nixos-source/base.qcow2`:
+#   nix-build nixos/release.nix -A proxmoxCloudImageHybrid.x86_64-linux
+
+source_image = "NixOS proxmoxCloudImageHybrid"
+os_family = "nixos"
+pkg_manager = "nix"
+requires = ["nix"]
+
+# /etc/systemd/system is a read-only store symlink on NixOS; bootstrap units go in /run.
+unit_dir = "/run/systemd/system"
+
+# ownenv.nix declares the guest units, so sessions do not push copies over them.
+declarative_units = true
+
+ca_path = "/etc/ownenv/ca.crt"
+build_disk = "20GiB"
+build_memory = "8GiB"

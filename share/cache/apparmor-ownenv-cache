@@ -1,0 +1,55 @@
+# AppArmor profile for ownenv-cache.service (attached by unit name, not path).
+# Loaded by default at install; toggle with `ownenv-cache-helper apparmor on|off`.
+
+abi <abi/4.0>,
+include <tunables/global>
+
+@{cache_etc}=/etc/ownenv-cache
+@{cache_share}=/usr/share/ownenv/cache
+@{cache_var}=/var/cache/ownenv-cache
+@{cache_state}=/var/lib/ownenv-cache
+@{cache_log}=/var/log/ownenv-cache
+
+profile ownenv-cache flags=(attach_disconnected) {
+  include <abstractions/base>
+  include <abstractions/nameservice>
+  include <abstractions/openssl>
+  include <abstractions/ssl_certs>
+
+  network inet stream,
+  network inet6 stream,
+  network inet dgram,
+  network inet6 dgram,
+  network unix stream,
+  network unix dgram,
+
+  signal (receive) peer=unconfined,
+  signal (send, receive) peer=ownenv-cache,
+  signal (send, receive) peer="ownenv-cache//&unconfined",
+
+  /usr/libexec/ownenv/ownenv-cache-watchdog mr,
+  /usr/sbin/squid-{openssl,gnutls} mrix,
+  @{cache_state}/watchdog-token r,
+  /run/systemd/notify w,
+
+  @{cache_etc}/** r,
+  @{cache_state}/squid-tokens r,
+  @{cache_state}/cacheable-hosts r,
+  @{cache_state}/conf.d-includes.conf r,
+  @{cache_share}/** r,
+  /usr/share/squid/** r,
+  /etc/squid/errorpage.css r,
+  /usr/share/squid-langpack/** r,
+  /etc/mtab r,
+  @{PROC}/@{pid}/mounts r,
+  @{PROC}/@{pid}/stat r,
+  owner @{cache_var}/ rw,
+  owner @{cache_var}/** rwk,
+  owner @{cache_log}/* rw,
+  owner /dev/shm/** rmw,
+
+  # `ix` rather than `Cx`: NoNewPrivileges forbids profile transitions on exec.
+  /usr/lib/squid/unlinkd rix,
+
+  include if exists <local/ownenv-cache>
+}

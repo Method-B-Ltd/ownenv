@@ -1,0 +1,11 @@
+description = "Pi coding agent CLI with persistent ~/.pi state"
+requires = ["node"]
+allow = [
+    "pi.dev",
+]
+
+[[mounts]]
+tag = "st-pi"
+kind = "state"
+host = "pi"
+guest = "$HOME/.pi"

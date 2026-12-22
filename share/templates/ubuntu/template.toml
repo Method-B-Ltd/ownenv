@@ -1,0 +1,5 @@
+source_image = "Ubuntu 26.04"
+os_family = "debian"
+pkg_manager = "apt"
+requires = ["ubuntu-repos"]
+build_disk = "10GiB"

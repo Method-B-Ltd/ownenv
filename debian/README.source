@@ -1,0 +1,9 @@
+ownenv's source package is built with debian/build-deb, not from a plain
+checkout. It builds a commit (HEAD, or --rev), taken with `git archive`;
+uncommitted changes are never included.
+
+build-deb reconstructs the pinned virtiofsd (patched) and cloud-hypervisor
+trees, fetches Debian's pinned CLOUDHV.fd UEFI firmware, and vendors every Rust
+crate into debian/cargo-vendor, then runs dpkg-buildpackage offline.
+
+See virtiofsd/README.md, cloud-hypervisor/vendor.sh, and cloudhv/vendor.sh.

@@ -1,0 +1,6 @@
+share/proxy/ownenv-proxy-helper usr/libexec/ownenv/
+share/proxy/disable-stock-nginx usr/libexec/ownenv/
+share/proxy/ownenv-proxy@.service usr/lib/systemd/system/
+share/proxy/ownenv-proxy-guard.service usr/lib/systemd/system/
+share/proxy/50-ownenv-proxy.rules usr/share/polkit-1/rules.d/
+share/proxy/proxy.toml etc/ownenv/

@@ -1,0 +1,17 @@
+[Unit]
+Description=Keep the ownenv package cache's nft table in place
+# The table is what stops Squid's uid connecting to this host's own services.
+# A ruleset reload deletes it (Debian's /etc/nftables.conf starts with `flush
+# ruleset`); this puts it back at once, or stops the cache if it cannot --
+# sessions' downloads then fail, naming the cache, rather than going through
+# an unconfined one.
+After=nftables.service
+PartOf=ownenv-cache.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+ExecStart=/usr/libexec/ownenv/ownenv-cache-helper guard
+Restart=always
+RestartSec=1
+NoNewPrivileges=yes

@@ -1,0 +1,917 @@
+diff --git a/src/main.rs b/src/main.rs
+index e92a742..fa20285 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -8,7 +8,7 @@ use std::collections::HashSet;
+ use std::convert::TryFrom;
+ use std::ffi::CString;
+ use std::os::unix::io::{FromRawFd, RawFd};
+-use std::path::Path;
++use std::path::{Path, PathBuf};
+ use std::str::FromStr;
+ use std::sync::Arc;
+ use std::time::Duration;
+@@ -23,6 +23,7 @@ use vhost_user_backend::Error::HandleRequest;
+ use vhost_user_backend::VhostUserDaemon;
+ use virtiofsd::filesystem::{FileSystem, SerializableFileSystem};
+ use virtiofsd::passthrough::read_only::PassthroughFsRo;
++use virtiofsd::passthrough::rules::{parse_rule, PassthroughFsRules, Rules};
+ use virtiofsd::passthrough::{
+     self, CachePolicy, InodeFileHandlesMode, MigrationMode, MigrationOnError, NegotiationMode,
+     PassthroughFs,
+@@ -178,6 +179,22 @@ struct Opt {
+     #[arg(long)]
+     readonly: bool,
+ 
++    /// Path within the shared directory that the guest may read but never modify. Applies to the
++    /// path and everything under it. Relative to the shared directory. May be given more than once.
++    #[arg(long = "readonly-path", value_name = "PATH")]
++    readonly_path: Vec<PathBuf>,
++
++    /// Path within the shared directory that does not exist as far as the guest is concerned:
++    /// absent from directory listings, ENOENT on lookup. Relative to the shared directory. May be
++    /// given more than once.
++    #[arg(long = "hidden-path", value_name = "PATH")]
++    hidden_path: Vec<PathBuf>,
++
++    /// Name that is read-only wherever it appears as a path component, with everything beneath
++    /// it (e.g. `.git`, at any depth). May be given more than once.
++    #[arg(long = "readonly-name", value_name = "NAME")]
++    readonly_name: Vec<String>,
++
+     /// Action to take when seccomp finds a not allowed syscall (none, kill, log, trap)
+     #[arg(long, value_parser = parse_seccomp, default_value = "kill")]
+     seccomp: SeccompAction,
+@@ -881,7 +898,53 @@ fn main() {
+         drop_capabilities(fs_cfg.inode_file_handles, opt.modcaps);
+     }
+ 
+-    if opt.readonly {
++    // Refused rather than repaired, as ownenv-p9 does: see parse_rule.
++    let parse = |flag: &str, paths: &[PathBuf]| -> Vec<PathBuf> {
++        paths
++            .iter()
++            .map(|p| {
++                parse_rule(p).unwrap_or_else(|e| {
++                    error!("--{flag} {e}");
++                    process::exit(1);
++                })
++            })
++            .collect()
++    };
++    let rules = Rules {
++        readonly: parse("readonly-path", &opt.readonly_path),
++        hidden: parse("hidden-path", &opt.hidden_path),
++        readonly_names: opt.readonly_name.clone(),
++    };
++    if rules
++        .readonly_names
++        .iter()
++        .any(|n| n.is_empty() || n.contains('/') || n == "." || n == "..")
++    {
++        error!("--readonly-name takes a single path component");
++        process::exit(1);
++    }
++
++    if !rules.is_empty() && opt.readonly {
++        error!("--readonly makes the whole share read-only; it cannot be combined with \
++                --readonly-path/--hidden-path");
++        process::exit(1);
++    }
++
++    if !rules.is_empty() && opt.sandbox == SandboxMode::None {
++        warn!("--sandbox=none weakens the isolation the path rules are enforcing; the rules \
++               themselves still apply, but the daemon is not confined");
++    }
++
++    if !rules.is_empty() {
++        // Whether the daemon pivot_root'ed decides how a resolved path is made relative to the
++        // share; see passthrough::rules.
++        let sandboxed = opt.sandbox != SandboxMode::None;
++        let fs = PassthroughFsRules::new(fs_cfg, rules, sandboxed).unwrap_or_else(|e| {
++            error!("Failed to create internal filesystem representation: {e}");
++            process::exit(1);
++        });
++        run_generic_fs(fs, listener, thread_pool_size, opt.tag);
++    } else if opt.readonly {
+         let fs = PassthroughFsRo::new(fs_cfg).unwrap_or_else(|e| {
+             error!("Failed to create internal filesystem representation: {e}");
+             process::exit(1);
+diff --git a/src/passthrough/mod.rs b/src/passthrough/mod.rs
+index 1f0a5e9..c6ff7f5 100644
+--- a/src/passthrough/mod.rs
++++ b/src/passthrough/mod.rs
+@@ -9,6 +9,7 @@ mod guest_fd_limit;
+ pub mod inode_store;
+ pub mod mount_fd;
+ pub mod read_only;
++pub mod rules;
+ pub mod stat;
+ pub mod util;
+ pub mod xattrmap;
+diff --git a/src/passthrough/rules.rs b/src/passthrough/rules.rs
+new file mode 100644
+index 0000000..b07d009
+--- /dev/null
++++ b/src/passthrough/rules.rs
+@@ -0,0 +1,800 @@
++// ownenv: per-path readonly/hidden rules for a shared directory.
++
++//! Implementation of a rule-filtered variant of [`PassthroughFs`].
++//!
++//! Where [`super::read_only::PassthroughFsRo`] makes the *whole* share read-only, this wrapper
++//! applies rules to individual paths within it:
++//!
++//! - **readonly**: the path, and everything under it, may be read but never modified; attempts to
++//!   modify get `EROFS`.
++//! - **hidden**: the path does not exist as far as the guest is concerned - absent from `readdir`,
++//!   `ENOENT` on lookup.
++//!
++//! The rules are enforced here, in the server, on the host side: the guest is not trusted to
++//! respect them.
++//!
++//! # How a path is resolved
++//!
++//! FUSE addresses inodes, not paths, and [`super::inode_store::InodeData`] carries no parent or
++//! name. Paths therefore come from `InodeData::get_path`, which reads `/proc/self/fd/<fd>` for the
++//! inode's `O_PATH` descriptor. Under `--sandbox=namespace` (the default) virtiofsd has
++//! pivot_root'ed into the shared directory, so what comes back is already relative to the share -
++//! the root inode is literally `/`.
++//!
++//! **This wrapper therefore requires a sandbox.** With `--sandbox=none` the readlink returns a host
++//! path unrelated to the share, no rule would match, and the guest would get unrestricted access.
++//! [`PassthroughFsRules::new`] refuses that combination rather than appearing to work.
++//!
++//! # Hardlinks across a rule boundary
++//!
++//! These rules are path-based, so a file hardlinked into two places with different rules has the
++//! effective permission of the laxest path. That is inherent to path-based rules.
++//! Hardlinking across a boundary defeats the rule; the answer is not to.
++//!
++//! One virtiofsd-specific detail, which does not change that but does explain a confusing trace:
++//! inodes are keyed by `(dev, ino, mnt_id)` and `do_lookup` reuses a cached `InodeData`, discarding
++//! the fd it just opened. `get_path` therefore reports whichever name the inode was *first* looked
++//! up through, so for a hardlinked file the rule that applies is order-dependent rather than
++//! always-laxest. The bytes reachable are the same either way.
++//!
++//! This cannot arise without a hardlink: a single name resolves deterministically, and directories
++//! cannot be hardlinked, so a readonly *directory* is never affected.
++
++use super::util::{ebadf, erofs};
++use super::PassthroughFs;
++use crate::filesystem::{
++    Context, DirEntry, DirectoryIterator, Entry, Extensions, FileSystem, FsOptions, GetxattrReply,
++    ListxattrReply, OpenOptions, SerializableFileSystem, SetattrValid, SetxattrFlags,
++    ZeroCopyReader, ZeroCopyWriter,
++};
++use crate::fuse;
++use std::convert::TryInto;
++use std::ffi::{CStr, CString, OsStr};
++use std::fs::File;
++use std::io;
++use std::os::unix::ffi::OsStrExt;
++use std::path::{Component, Path, PathBuf};
++use std::sync::atomic::AtomicBool;
++use std::sync::Arc;
++use std::time::Duration;
++
++/// The rules applied to a share.
++///
++/// Paths are relative to the share root and carry nothing but ordinary names: [`parse_rule`] admits
++/// only rules already in that form, and [`normalise`] puts a path from `get_path` into it, so the
++/// two compare directly.
++#[derive(Debug, Default, Clone)]
++pub struct Rules {
++    /// Readable, never writable. Applies to the path and everything beneath it.
++    pub readonly: Vec<PathBuf>,
++    /// Absent entirely: filtered from `readdir`, `ENOENT` on lookup.
++    pub hidden: Vec<PathBuf>,
++    /// Names that are readonly wherever they appear as a path component, and everything beneath
++    /// them -- `.git`, at any depth. Matched by name, not path, so no rename of an ancestor moves
++    /// anything out from under the rule.
++    pub readonly_names: Vec<String>,
++}
++
++/// Whether a path component is `name`, as the host filesystem would see it:
++/// case-insensitive, trailing dots and spaces trimmed, because a casefolded or
++/// SMB-backed share resolves `.GIT` and `.git.` to the same file.
++pub fn name_matches(component: &[u8], name: &str) -> bool {
++    let mut end = component.len();
++    while end > 0 && (component[end - 1] == b'.' || component[end - 1] == b' ') {
++        end -= 1;
++    }
++    component[..end].eq_ignore_ascii_case(name.as_bytes())
++}
++
++/// A rule as given on the command line, in the one form [`Rules::covers`] can match: relative to
++/// the share, nothing but ordinary names.
++///
++/// This used to be [`normalise`], which drops every component that is not a name: `./x` worked,
++/// but `a/../ro.txt` became `a/ro.txt` -- a rule for a different file, leaving `ro.txt` writable
++/// -- and `/etc` silently became `etc`. `.` and `..` are refused rather than resolved: `..` can
++/// only be resolved lexically, which is not what the host does once a symlink is involved, and a
++/// rule is a security setting, so one that does not say plainly what it covers is a mistake to
++/// report, not to guess at. ownenv refuses the same rules in the project file, and ownenv-p9 the
++/// same set; this does not trust its caller to have. An empty rule is refused too: `--readonly`
++/// is how a whole share is made read-only, and a whole-share rule must not arrive by accident.
++///
++/// Repeated and trailing slashes are accepted: they spell no component, so they cannot change
++/// what the rule names. Checked on the bytes, because `Path::components` already drops an
++/// interior `.`.
++pub fn parse_rule(raw: &Path) -> Result<PathBuf, String> {
++    let bytes = raw.as_os_str().as_bytes();
++    if bytes.starts_with(b"/") {
++        return Err(format!("{raw:?} is absolute; rules are relative to the shared directory"));
++    }
++    let mut rule = PathBuf::new();
++    for c in bytes.split(|b| *b == b'/').filter(|c| !c.is_empty()) {
++        if c == b"." || c == b".." {
++            return Err(format!("{raw:?} has a `.` or `..` component; name the path directly"));
++        }
++        rule.push(OsStr::from_bytes(c));
++    }
++    if rule.as_os_str().is_empty() {
++        return Err(format!("{raw:?} names no path; a rule covering the whole share is refused"));
++    }
++    Ok(rule)
++}
++
++/// A path from `get_path` relative to the share, for comparing with the rules: the leading `/` of
++/// a sandboxed readlink dropped. The kernel reports no `.` or `..`, so nothing else is removed.
++/// Never for rules; see [`parse_rule`].
++pub fn normalise(p: &Path) -> PathBuf {
++    p.components()
++        .filter(|c| matches!(c, Component::Normal(_)))
++        .collect()
++}
++
++impl Rules {
++    pub fn is_empty(&self) -> bool {
++        self.readonly.is_empty() && self.hidden.is_empty() && self.readonly_names.is_empty()
++    }
++
++    /// Whether `rel` is `entry` itself or lies beneath it.
++    ///
++    /// `Path::starts_with` compares whole components, so a rule for `build` does not accidentally
++    /// cover `build-output` the way a string prefix would.
++    fn covers(list: &[PathBuf], rel: &Path) -> bool {
++        list.iter().any(|entry| rel.starts_with(entry))
++    }
++
++    fn is_readonly(&self, rel: &Path) -> bool {
++        Self::covers(&self.readonly, rel)
++            || rel.components().any(|c| {
++                self.readonly_names
++                    .iter()
++                    .any(|n| name_matches(c.as_os_str().as_bytes(), n))
++            })
++    }
++
++    fn is_hidden(&self, rel: &Path) -> bool {
++        Self::covers(&self.hidden, rel)
++    }
++
++    /// Whether moving, removing or replacing `rel` would touch a rule: `rel` is covered by one,
++    /// or is an ancestor of one.
++    ///
++    /// Covering alone let `mv .git .gx` through while `.git/hooks` was readonly -- write the hook
++    /// as `.gx/hooks/x`, then move it back -- and `mv config c2` reveal a hidden `config/secrets`.
++    /// Hidden paths count too: rename, unlink and link name an entry directly rather than looking
++    /// it up, so the lookup that hides it never runs.
++    fn guards(&self, rel: &Path) -> bool {
++        self.is_readonly(rel)
++            || self
++                .readonly
++                .iter()
++                .chain(self.hidden.iter())
++                .any(|entry| rel.starts_with(entry) || entry.starts_with(rel))
++    }
++}
++
++/// A `DirectoryIterator` over entries copied out of another one, with hidden entries dropped.
++///
++/// Copying rather than filtering lazily is deliberate. `DirEntry` borrows its name from the
++/// iterator, so a lazy filter would have to return a borrow taken inside a loop that also re-borrows
++/// the iterator - which stable Rust rejects (E0499). Copying one `readdir` batch costs an allocation
++/// per call and makes the whole thing safe code.
++pub struct FilteredDir {
++    entries: Vec<(libc::ino64_t, u64, u32, CString)>,
++    pos: usize,
++}
++
++impl FilteredDir {
++    fn collect<I: DirectoryIterator>(mut src: I, dir: &Path, hidden: &[PathBuf]) -> Self {
++        let mut entries = Vec::new();
++        while let Some(e) = src.next() {
++            let mut candidate = dir.to_path_buf();
++            candidate.push(OsStr::from_bytes(e.name.to_bytes()));
++            if Rules::covers(hidden, &candidate) {
++                continue;
++            }
++            entries.push((e.ino, e.offset, e.type_, e.name.to_owned()));
++        }
++        FilteredDir { entries, pos: 0 }
++    }
++}
++
++impl DirectoryIterator for FilteredDir {
++    fn next(&mut self) -> Option<DirEntry<'_>> {
++        let i = self.pos;
++        if i >= self.entries.len() {
++            return None;
++        }
++        // Advance before taking the reference, so the borrow of `self.entries` does not overlap
++        // the mutation of `self.pos`.
++        self.pos += 1;
++        let e = &self.entries[i];
++        Some(DirEntry {
++            ino: e.0,
++            offset: e.1,
++            type_: e.2,
++            name: e.3.as_c_str(),
++        })
++    }
++}
++
++/// Wrapper around `PassthroughFs` applying per-path rules.
++/// `EINVAL` unless `name` is one ordinary path component.
++///
++/// The kernel's FUSE client never sends anything else, but a guest that controls its own kernel
++/// can: a name such as `link/config` has no `.git` component for the rules to match, and the
++/// passthrough hands it to `renameat`, `linkat` and friends, which follow `link` -- a symlink to
++/// `.git`, or to anywhere on the host, since the daemon runs unsandboxed. Every rule assumes a
++/// name is one component; this is where that is enforced.
++fn one_component(name: &CStr) -> io::Result<()> {
++    let bytes = name.to_bytes();
++    if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
++        Err(io::Error::from_raw_os_error(libc::EINVAL))
++    } else {
++        Ok(())
++    }
++}
++
++pub struct PassthroughFsRules {
++    inner: PassthroughFs,
++    rules: Rules,
++    /// Prefix to strip from a resolved path to make it relative to the share.
++    ///
++    /// Empty when sandboxed: the pivot_root has already made `/proc/self/fd` paths relative to the
++    /// share. Otherwise the shared directory, because without the pivot_root the kernel reports
++    /// full host paths.
++    strip: PathBuf,
++}
++
++impl PassthroughFsRules {
++    /// Create a rule-filtered filesystem.
++    ///
++    /// `sandboxed` is false only for `--sandbox=none`, which changes what `/proc/self/fd` reports
++    /// and therefore how a path is made relative to the share; see the module docs.
++    pub fn new(cfg: super::Config, rules: Rules, sandboxed: bool) -> io::Result<Self> {
++        // Rules are public fields, so they need not have come through parse_rule, and one covers()
++        // cannot match fails open: the file it names is served unrestricted. Checked here too,
++        // where the rules are enforced, rather than trusting every caller.
++        let plain = |r: &PathBuf| {
++            !r.as_os_str().is_empty() && r.components().all(|c| matches!(c, Component::Normal(_)))
++        };
++        if let Some(r) = rules.readonly.iter().chain(rules.hidden.iter()).find(|r| !plain(r)) {
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                format!("rule {r:?} is not a plain relative path, so it would match nothing"),
++            ));
++        }
++        let strip = if sandboxed {
++            PathBuf::new()
++        } else {
++            PathBuf::from(&cfg.root_dir)
++        };
++        let inner = PassthroughFs::new(cfg)?;
++        Ok(PassthroughFsRules {
++            inner,
++            rules,
++            strip,
++        })
++    }
++
++    /// This inode's path relative to the share root, with no leading `/`.
++    ///
++    /// Returns `EBADF` for anything that resolves outside the share: a rule cannot be evaluated
++    /// against it, and silently treating it as unrestricted would be the wrong way to fail.
++    fn path_of(&self, inode: <PassthroughFs as FileSystem>::Inode) -> io::Result<PathBuf> {
++        if inode == fuse::ROOT_ID {
++            return Ok(PathBuf::new());
++        }
++        let data = self.inner.inodes.get(inode).ok_or_else(ebadf)?;
++        let path = data
++            .get_path(&self.inner.proc_self_fd)
++            .map_err(|_| ebadf())?;
++        let path = Path::new(OsStr::from_bytes(path.to_bytes()));
++        let path = if self.strip.as_os_str().is_empty() {
++            path
++        } else {
++            path.strip_prefix(&self.strip).map_err(|_| ebadf())?
++        };
++        Ok(normalise(path))
++    }
++
++    /// The path a `(parent, name)` pair refers to.
++    fn path_under(
++        &self,
++        parent: <PassthroughFs as FileSystem>::Inode,
++        name: &CStr,
++    ) -> io::Result<PathBuf> {
++        let mut p = self.path_of(parent)?;
++        p.push(OsStr::from_bytes(name.to_bytes()));
++        Ok(p)
++    }
++
++    /// `EROFS` if this inode is covered by a readonly rule.
++    fn writable(&self, inode: <PassthroughFs as FileSystem>::Inode) -> io::Result<()> {
++        if self.rules.is_readonly(&self.path_of(inode)?) {
++            Err(erofs())
++        } else {
++            Ok(())
++        }
++    }
++
++    /// `EROFS` if the named entry under `parent` is covered by a readonly rule.
++    ///
++    /// Checked against the target path rather than the parent, so a rule on a single file does not
++    /// freeze its whole directory.
++    fn writable_under(
++        &self,
++        parent: <PassthroughFs as FileSystem>::Inode,
++        name: &CStr,
++    ) -> io::Result<()> {
++        if self.rules.is_readonly(&self.path_under(parent, name)?) {
++            Err(erofs())
++        } else {
++            Ok(())
++        }
++    }
++
++    /// `EROFS` if moving, removing or replacing the named entry under `parent` would touch a rule.
++    /// See `Rules::guards`.
++    fn movable_under(
++        &self,
++        parent: <PassthroughFs as FileSystem>::Inode,
++        name: &CStr,
++    ) -> io::Result<()> {
++        if self.rules.guards(&self.path_under(parent, name)?) {
++            Err(erofs())
++        } else {
++            Ok(())
++        }
++    }
++
++    /// Refuse a write-mode open of a readonly path, leaving read-mode opens alone.
++    ///
++    /// `O_PATH` is allowed wholesale: it grants neither read nor write access. `O_TRUNC` and
++    /// `O_TMPFILE` count as writing even with `O_RDONLY`, because both modify the file.
++    fn guard_open(&self, inode: <PassthroughFs as FileSystem>::Inode, flags: u32) -> io::Result<()> {
++        let cflags: libc::c_int = flags
++            .try_into()
++            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
++
++        if cflags & libc::O_PATH != 0 {
++            return Ok(());
++        }
++
++        let writing = cflags & libc::O_ACCMODE != libc::O_RDONLY
++            || cflags & libc::O_TRUNC == libc::O_TRUNC
++            || cflags & libc::O_TMPFILE == libc::O_TMPFILE;
++
++        if writing {
++            self.writable(inode)?;
++        }
++        Ok(())
++    }
++}
++
++/// Create function definitions that always fall through to the corresponding function on
++/// `self.inner`.
++macro_rules! ops_allow {
++    {
++        $(
++            fn $name:ident$(<$($gen_name:ident: $gen_trait:path),*>)?(
++                &self
++                $(, $($par_name:ident: $par_type:ty),*)?
++                $(,)?
++            )$( -> $ret:ty)?;
++        )*
++    } => {
++        $(
++            fn $name$(<$($gen_name: $gen_trait),*>)?(
++                &self
++                $(, $($par_name: $par_type),*)?
++            )$( -> $ret)? {
++                self.inner.$name($($($par_name),*)?)
++            }
++        )*
++    }
++}
++
++impl FileSystem for PassthroughFsRules {
++    type Inode = <PassthroughFs as FileSystem>::Inode;
++    type Handle = <PassthroughFs as FileSystem>::Handle;
++    type DirIter = FilteredDir;
++
++    // Reads and bookkeeping: no rule can apply, so pass straight through.
++    ops_allow! {
++        fn init(&self, capable: FsOptions) -> io::Result<FsOptions>;
++        fn destroy(&self);
++        fn forget(&self, ctx: Context, inode: Self::Inode, count: u64);
++        fn batch_forget(&self, ctx: Context, requests: Vec<(Self::Inode, u64)>);
++        fn getattr(&self,
++            ctx: Context,
++            inode: Self::Inode,
++            handle: Option<Self::Handle>,
++        ) -> io::Result<(fuse::Attr, Duration)>;
++        fn readlink(&self, ctx: Context, inode: Self::Inode) -> io::Result<Vec<u8>>;
++        fn read<W: ZeroCopyWriter>(
++            &self,
++            ctx: Context,
++            inode: Self::Inode,
++            handle: Self::Handle,
++            w: W,
++            size: u32,
++            offset: u64,
++            lock_owner: Option<u64>,
++            flags: u32,
++        ) -> io::Result<usize>;
++        fn flush(
++            &self,
++            ctx: Context,
++            inode: Self::Inode,
++            handle: Self::Handle,
++            lock_owner: u64,
++        ) -> io::Result<()>;
++        fn fsync(
++            &self,
++            ctx: Context,
++            inode: Self::Inode,
++            datasync: bool,
++            handle: Self::Handle,
++        ) -> io::Result<()>;
++        fn release(
++            &self,
++            ctx: Context,
++            inode: Self::Inode,
++            flags: u32,
++            handle: Self::Handle,
++            flush: bool,
++            flock_release: bool,
++            lock_owner: Option<u64>,
++        ) -> io::Result<()>;
++        fn statfs(&self, ctx: Context, inode: Self::Inode) -> io::Result<libc::statvfs64>;
++        fn getxattr(
++            &self,
++            ctx: Context,
++            inode: Self::Inode,
++            name: &CStr,
++            size: u32,
++        ) -> io::Result<GetxattrReply>;
++        fn listxattr(
++            &self,
++            ctx: Context,
++            inode: Self::Inode,
++            size: u32,
++        ) -> io::Result<ListxattrReply>;
++        fn opendir(
++            &self,
++            ctx: Context,
++            inode: Self::Inode,
++            flags: u32,
++        ) -> io::Result<(Option<Self::Handle>, OpenOptions)>;
++        fn fsyncdir(
++            &self,
++            ctx: Context,
++            inode: Self::Inode,
++            datasync: bool,
++            handle: Self::Handle,
++        ) -> io::Result<()>;
++        fn releasedir(
++            &self,
++            ctx: Context,
++            inode: Self::Inode,
++            flags: u32,
++            handle: Self::Handle,
++        ) -> io::Result<()>;
++        fn lseek(
++            &self,
++            ctx: Context,
++            inode: Self::Inode,
++            handle: Self::Handle,
++            offset: u64,
++            whence: u32,
++        ) -> io::Result<u64>;
++        fn syncfs(&self, ctx: Context, inode: Self::Inode) -> io::Result<()>;
++    }
++
++    /// A hidden path must not resolve at all.
++    fn lookup(&self, ctx: Context, parent: Self::Inode, name: &CStr) -> io::Result<Entry> {
++        one_component(name)?;
++        if self.rules.is_hidden(&self.path_under(parent, name)?) {
++            return Err(io::Error::from_raw_os_error(libc::ENOENT));
++        }
++        self.inner.lookup(ctx, parent, name)
++    }
++
++    /// Drop hidden entries from the listing.
++    fn readdir(
++        &self,
++        ctx: Context,
++        inode: Self::Inode,
++        handle: Self::Handle,
++        size: u32,
++        offset: u64,
++    ) -> io::Result<Self::DirIter> {
++        let src = self.inner.readdir(ctx, inode, handle, size, offset)?;
++        if self.rules.hidden.is_empty() {
++            return Ok(FilteredDir::collect(src, Path::new(""), &[]));
++        }
++        let dir = self.path_of(inode)?;
++        Ok(FilteredDir::collect(src, &dir, &self.rules.hidden))
++    }
++
++    fn setattr(
++        &self,
++        ctx: Context,
++        inode: Self::Inode,
++        attr: fuse::SetattrIn,
++        handle: Option<Self::Handle>,
++        valid: SetattrValid,
++    ) -> io::Result<(fuse::Attr, Duration)> {
++        self.writable(inode)?;
++        self.inner.setattr(ctx, inode, attr, handle, valid)
++    }
++
++    fn symlink(
++        &self,
++        ctx: Context,
++        linkname: &CStr,
++        parent: Self::Inode,
++        name: &CStr,
++        extensions: Extensions,
++    ) -> io::Result<Entry> {
++        one_component(name)?;
++        // A symlink can stand in for an ancestor that does not exist yet, pointing a rule's path
++        // at a tree written without it.
++        self.movable_under(parent, name)?;
++        self.inner
++            .symlink(ctx, linkname, parent, name, extensions)
++    }
++
++    fn mknod(
++        &self,
++        ctx: Context,
++        parent: Self::Inode,
++        name: &CStr,
++        mode: u32,
++        rdev: u32,
++        umask: u32,
++        extensions: Extensions,
++    ) -> io::Result<Entry> {
++        one_component(name)?;
++        self.writable_under(parent, name)?;
++        self.inner
++            .mknod(ctx, parent, name, mode, rdev, umask, extensions)
++    }
++
++    fn mkdir(
++        &self,
++        ctx: Context,
++        parent: Self::Inode,
++        name: &CStr,
++        mode: u32,
++        umask: u32,
++        extensions: Extensions,
++    ) -> io::Result<Entry> {
++        one_component(name)?;
++        self.writable_under(parent, name)?;
++        self.inner
++            .mkdir(ctx, parent, name, mode, umask, extensions)
++    }
++
++    fn unlink(&self, ctx: Context, parent: Self::Inode, name: &CStr) -> io::Result<()> {
++        one_component(name)?;
++        self.movable_under(parent, name)?;
++        self.inner.unlink(ctx, parent, name)
++    }
++
++    fn rmdir(&self, ctx: Context, parent: Self::Inode, name: &CStr) -> io::Result<()> {
++        one_component(name)?;
++        self.movable_under(parent, name)?;
++        self.inner.rmdir(ctx, parent, name)
++    }
++
++    /// Both ends have to be writable: a rename moves the source away as well as creating the
++    /// destination.
++    fn rename(
++        &self,
++        ctx: Context,
++        olddir: Self::Inode,
++        oldname: &CStr,
++        newdir: Self::Inode,
++        newname: &CStr,
++        flags: u32,
++    ) -> io::Result<()> {
++        one_component(oldname)?;
++        one_component(newname)?;
++        self.movable_under(olddir, oldname)?;
++        self.movable_under(newdir, newname)?;
++        self.inner
++            .rename(ctx, olddir, oldname, newdir, newname, flags)
++    }
++
++    /// Refused when the *new* name lands in a readonly area. Note this cannot stop a hardlink that
++    /// already exists on the host; see the module docs.
++    fn link(
++        &self,
++        ctx: Context,
++        inode: Self::Inode,
++        newparent: Self::Inode,
++        newname: &CStr,
++    ) -> io::Result<Entry> {
++        one_component(newname)?;
++        self.movable_under(newparent, newname)?;
++        // The source too: a second name for a readonly file is a writable alias of it, since rules
++        // are matched on paths and the new path is not covered.
++        let source = self.path_of(inode)?;
++        if self.rules.is_readonly(&source) || self.rules.is_hidden(&source) {
++            return Err(erofs());
++        }
++        self.inner.link(ctx, inode, newparent, newname)
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    fn write<R: ZeroCopyReader>(
++        &self,
++        ctx: Context,
++        inode: Self::Inode,
++        handle: Self::Handle,
++        r: R,
++        size: u32,
++        offset: u64,
++        lock_owner: Option<u64>,
++        delayed_write: bool,
++        kill_priv: bool,
++        flags: u32,
++    ) -> io::Result<usize> {
++        self.writable(inode)?;
++        self.inner.write(
++            ctx,
++            inode,
++            handle,
++            r,
++            size,
++            offset,
++            lock_owner,
++            delayed_write,
++            kill_priv,
++            flags,
++        )
++    }
++
++    fn fallocate(
++        &self,
++        ctx: Context,
++        inode: Self::Inode,
++        handle: Self::Handle,
++        mode: u32,
++        offset: u64,
++        length: u64,
++    ) -> io::Result<()> {
++        self.writable(inode)?;
++        self.inner
++            .fallocate(ctx, inode, handle, mode, offset, length)
++    }
++
++    fn setxattr(
++        &self,
++        ctx: Context,
++        inode: Self::Inode,
++        name: &CStr,
++        value: &[u8],
++        flags: u32,
++        extra_flags: SetxattrFlags,
++    ) -> io::Result<()> {
++        self.writable(inode)?;
++        self.inner
++            .setxattr(ctx, inode, name, value, flags, extra_flags)
++    }
++
++    fn removexattr(&self, ctx: Context, inode: Self::Inode, name: &CStr) -> io::Result<()> {
++        self.writable(inode)?;
++        self.inner.removexattr(ctx, inode, name)
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    fn copyfilerange(
++        &self,
++        ctx: Context,
++        inode_in: Self::Inode,
++        handle_in: Self::Handle,
++        offset_in: u64,
++        inode_out: Self::Inode,
++        handle_out: Self::Handle,
++        offset_out: u64,
++        len: u64,
++        flags: u64,
++    ) -> io::Result<usize> {
++        // Only the destination is modified.
++        self.writable(inode_out)?;
++        self.inner.copyfilerange(
++            ctx, inode_in, handle_in, offset_in, inode_out, handle_out, offset_out, len, flags,
++        )
++    }
++
++    fn open(
++        &self,
++        ctx: Context,
++        inode: Self::Inode,
++        kill_priv: bool,
++        flags: u32,
++    ) -> io::Result<(Option<Self::Handle>, OpenOptions)> {
++        self.guard_open(inode, flags)?;
++        self.inner.open(ctx, inode, kill_priv, flags)
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    fn create(
++        &self,
++        ctx: Context,
++        parent: Self::Inode,
++        name: &CStr,
++        mode: u32,
++        kill_priv: bool,
++        flags: u32,
++        umask: u32,
++        extensions: Extensions,
++    ) -> io::Result<(Entry, Option<Self::Handle>, OpenOptions)> {
++        one_component(name)?;
++        let path = self.path_under(parent, name)?;
++        if self.rules.is_hidden(&path) {
++            return Err(io::Error::from_raw_os_error(libc::ENOENT));
++        }
++        if self.rules.is_readonly(&path) {
++            return Err(erofs());
++        }
++        self.inner
++            .create(ctx, parent, name, mode, kill_priv, flags, umask, extensions)
++    }
++
++    fn access(&self, ctx: Context, inode: Self::Inode, mask: u32) -> io::Result<()> {
++        if mask & libc::W_OK as u32 != 0 {
++            self.writable(inode)?;
++        }
++        self.inner.access(ctx, inode, mask)
++    }
++}
++
++impl SerializableFileSystem for PassthroughFsRules {
++    ops_allow! {
++        fn prepare_serialization(&self, cancel: Arc<AtomicBool>);
++        fn serialize(&self, state_pipe: File) -> io::Result<()>;
++        fn deserialize_and_apply(&self, state_pipe: File) -> io::Result<()>;
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// A rule spelled with `.` or `..` would match nothing or the wrong file;
++    /// refused here to match ownenv's config validation.
++    #[test]
++    fn parse_rule_accepts_only_plain_relative_paths() {
++        for raw in [
++            "./secret.txt", "a/../ro.txt", "secret.txt/.", "a/./b", "..", ".", "../x", "/etc",
++            "/", "", "//", "/.git/hooks",
++        ] {
++            assert!(parse_rule(Path::new(raw)).is_err(), "{:?} must be refused", raw);
++        }
++        for (raw, want) in [
++            ("secret.txt", "secret.txt"),
++            (".git/hooks", ".git/hooks"),
++            ("dist/", "dist"),
++            ("config//secrets.env", "config/secrets.env"),
++            ("...", "..."),
++            ("a/.b/c..", "a/.b/c.."),
++        ] {
++            assert_eq!(parse_rule(Path::new(raw)).expect(raw), PathBuf::from(want));
++        }
++    }
++
++    /// A parsed rule matches what `get_path` reports for the file it names.
++    #[test]
++    fn parsed_rules_match_resolved_paths() {
++        let rules = Rules {
++            readonly: vec![parse_rule(Path::new("a//ro.txt/")).unwrap()],
++            hidden: vec![parse_rule(Path::new("config/secrets.env")).unwrap()],
++            readonly_names: vec![],
++        };
++        assert!(rules.is_readonly(&normalise(Path::new("/a/ro.txt"))));
++        assert!(rules.is_hidden(&normalise(Path::new("/config/secrets.env"))));
++        assert!(!rules.is_hidden(&normalise(Path::new("/config/secrets.env.example"))));
++    }
++}

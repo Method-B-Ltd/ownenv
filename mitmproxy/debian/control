@@ -1,0 +1,52 @@
+Source: ownenv-mitmproxy
+Section: net
+Priority: optional
+Maintainer: Michael Mulqueen <mike@method-b.uk>
+Build-Depends:
+ debhelper-compat (= 13),
+ python3,
+ python3-pip,
+ python3-packaging,
+# What mitmproxy uses from Ubuntu: installed so debian/deps.py can check the
+# versions and the build can import mitmproxy against them.
+ python3-aioquic,
+ python3-argon2,
+ python3-asgiref,
+ python3-bcrypt,
+ python3-brotli,
+ python3-certifi,
+ python3-cryptography,
+ python3-flask,
+ python3-h2,
+ python3-hyperframe,
+ python3-kaitaistruct,
+ python3-ldap3,
+ python3-openssl,
+ python3-publicsuffix2,
+ python3-pyparsing,
+ python3-pyperclip,
+ python3-ruamel.yaml,
+ python3-sortedcontainers,
+ python3-tornado,
+ python3-urwid,
+ python3-wsproto,
+Standards-Version: 4.7.2
+Rules-Requires-Root: no
+
+Package: ownenv-mitmproxy
+Architecture: any
+Depends:
+ python3 (>= 3.12),
+ ${mitmproxy:Depends},
+ ${shlibs:Depends},
+ ${misc:Depends},
+Description: mitmproxy for ownenv's egress proxy
+ A private copy of mitmproxy, at the version ownenv's egress allowlist was
+ tested against; the distribution's mitmproxy is a 2022 release. Only mitmproxy
+ and the parts Ubuntu does not package are bundled. Everything else, including
+ the cryptography and OpenSSL bindings, comes from Ubuntu and gets its security
+ updates.
+ .
+ Installed under /usr/lib/ownenv-mitmproxy and reached only as
+ /usr/lib/ownenv/mitmdump: it puts nothing on PATH and does not conflict with
+ the distribution's mitmproxy package.

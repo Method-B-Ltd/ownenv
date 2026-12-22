@@ -1,0 +1,8 @@
+[Unit]
+Description=ownenv VM-local directories (.venv, node_modules, ...)
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=/etc/ownenv/session.env
+ExecStart=/usr/local/lib/ownenv/local-dirs.sh

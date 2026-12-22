@@ -1,0 +1,72 @@
+#!/bin/sh
+set -e
+
+# Whether this package's kernel state (AppArmor profile or nft table) belongs
+# to this system. Duplicated in postrm (kept identical by tests).
+ownenv_live_kernel() {
+    lk_root=${1:-}
+    lk_kind=${2:-nft}
+    [ -d "$lk_root/run/systemd/system" ] || return 1
+    if [ -z "$lk_root" ] && command -v systemd-detect-virt >/dev/null 2>&1 &&
+            systemd-detect-virt --quiet --chroot; then
+        return 1
+    fi
+    if [ "$lk_kind" = apparmor ] && [ -e "$lk_root/run/systemd/container" ]; then
+        return 1
+    fi
+    return 0
+}
+
+# Link and load the AppArmor profile by default; warn without failing install if unavailable.
+ownenv_apparmor() {
+    root=${1:-}
+    profile=/usr/share/ownenv/cache/apparmor-ownenv-cache
+    link=$root/etc/apparmor.d/ownenv-cache
+    if [ -d "$root/etc/apparmor.d" ] && { [ -L "$link" ] || [ ! -e "$link" ]; }; then
+        ln -sfn "$profile" "$link"
+    fi
+    if [ "$(cat "$root/sys/module/apparmor/parameters/enabled" 2>/dev/null)" != Y ]; then
+        echo "ownenv-cache: AppArmor is not enabled in this kernel; Squid runs without its" \
+             "profile (its systemd sandbox still applies)"
+        return 0
+    fi
+    if ! command -v apparmor_parser >/dev/null 2>&1 || { [ ! -e "$link" ] && [ ! -L "$link" ]; }; then
+        echo "ownenv-cache: AppArmor's tools are not installed (apt install apparmor);" \
+             "Squid runs without its profile until they are and this package is reconfigured"
+        return 0
+    fi
+    if [ -e "$root/etc/apparmor.d/disable/ownenv-cache" ] || [ -L "$root/etc/apparmor.d/disable/ownenv-cache" ]; then
+        echo "ownenv-cache: the AppArmor profile is disabled by an admin" \
+             "(/etc/apparmor.d/disable/ownenv-cache); re-enable: ownenv-cache-helper apparmor on"
+        return 0
+    fi
+    if ! ownenv_live_kernel "$root" apparmor; then
+        echo "ownenv-cache: the AppArmor profile is linked but not loaded: this is a chroot," \
+             "an image build or a container, whose kernel is not this system's own"
+        return 0
+    fi
+    if ! apparmor_parser -r -W "$link"; then
+        echo "ownenv-cache: warning: the AppArmor profile did not load (above); Squid runs" \
+             "without it, and \`ownenv cache status\` shows that, until it is fixed" >&2
+    fi
+    return 0
+}
+
+if [ "$1" = triggered ]; then
+    if [ -d /run/systemd/system ]; then
+        deb-systemd-invoke try-reload-or-restart ownenv-cache.service >/dev/null 2>&1 || true
+    fi
+    exit 0
+fi
+
+if [ "$1" = configure ] && [ -d /run/systemd/system ]; then
+    if [ -z "${2:-}" ]; then
+        /usr/libexec/ownenv/ownenv-cache-helper stock-squid || true
+    fi
+fi
+if [ "$1" = configure ]; then
+    ownenv_apparmor
+fi
+
+#DEBHELPER#
+exit 0

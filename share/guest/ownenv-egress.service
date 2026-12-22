@@ -1,0 +1,24 @@
+[Unit]
+Description=ownenv egress forwarder (guest TCP -> host vsock)
+
+[Service]
+Type=exec
+EnvironmentFile=/etc/ownenv/session.env
+# $OWNENV_FORWARD_ARGS is intentionally unbraced for word-splitting.
+ExecStart=/usr/local/lib/ownenv/ownenv-guest forward \
+    --listen-host ${OWNENV_LISTEN_HOST} \
+    --listen-port ${OWNENV_LISTEN_PORT} \
+    --vsock-port ${OWNENV_VSOCK_PORT} \
+    $OWNENV_FORWARD_ARGS
+Restart=on-failure
+RestartSec=1
+
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_VSOCK
+SystemCallFilter=@system-service
+MemoryDenyWriteExecute=yes

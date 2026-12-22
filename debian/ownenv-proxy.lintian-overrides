@@ -1,0 +1,4 @@
+# Stopping every instance of a template unit, which deb-systemd-invoke cannot
+# express; debhelper does not manage instances of templates at all.
+ownenv-proxy: maintainer-script-calls-systemctl [prerm:*]
+ownenv-proxy: maintainer-script-calls-systemctl [postinst:*]

@@ -1,0 +1,7 @@
+# A static-pie: it runs in VMs before they are provisioned, so it may assume
+# nothing but a kernel. It is not a shared library.
+ownenv: shared-library-lacks-prerequisites [usr/lib/ownenv/ownenv-guest]
+# Data: pushed into a build VM, made executable there and run there, never on
+# the host.
+ownenv: script-not-executable [usr/share/ownenv/templates/*/provision.sh]
+ownenv: script-not-executable [usr/share/ownenv/modules/*/provision*.sh]

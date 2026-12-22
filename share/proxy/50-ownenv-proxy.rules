@@ -1,0 +1,19 @@
+// Lets a member of the ownenv group manage their own ownenv-proxy@<user>
+// instance, and nobody else's, without sudo. `ownenv` means "may use ownenv's
+// shared host services"; the package cache (ownenv-cache) reads the same group.
+//
+// isInGroup() looks at the calling process's credentials, not the group file:
+// a user added to the group can use this from their next login on (for `ownenv
+// up`, once their systemd user manager restarts).
+polkit.addRule(function (action, subject) {
+    if (action.id != "org.freedesktop.systemd1.manage-units")
+        return polkit.Result.NOT_HANDLED;
+    if (action.lookup("unit") != "ownenv-proxy@" + subject.user + ".service")
+        return polkit.Result.NOT_HANDLED;
+    if (!subject.isInGroup("ownenv"))
+        return polkit.Result.NOT_HANDLED;
+    var verb = action.lookup("verb");
+    if (verb == "start" || verb == "stop" || verb == "restart" || verb == "reload")
+        return polkit.Result.YES;
+    return polkit.Result.NOT_HANDLED;
+});

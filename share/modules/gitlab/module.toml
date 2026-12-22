@@ -1,0 +1,4 @@
+description = "GitLab HTTPS git, API, and release downloads"
+allow = [
+    "gitlab.com",
+]

@@ -1,0 +1,18 @@
+description = "Claude Code CLI with persistent ~/.claude state"
+requires = ["node"]
+allow = [
+    "api.anthropic.com",
+    "claude.ai",
+    "claude.com",
+    "platform.claude.com",
+    "downloads.claude.ai",
+    "code.claude.com",
+    "storage.googleapis.com",
+    "raw.githubusercontent.com",
+]
+
+[[mounts]]
+tag = "st-claude"
+kind = "state"
+host = "claude"
+guest = "$HOME/.claude"

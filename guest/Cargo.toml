@@ -1,0 +1,18 @@
+[package]
+name = "ownenv-guest"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+# The only dependency, and only for AF_VSOCK and mount(2), neither of which std
+# exposes. Keeping it at one crate is what makes a static build trivial and the
+# binary small enough to push into every VM on every session.
+libc = "0.2"
+
+[profile.release]
+opt-level = 2
+# The binary is pushed into the guest on every session, so size is latency.
+# Nothing here is ever debugged from a symbolicated backtrace -- it fails with
+# an errno and a path.
+strip = true
