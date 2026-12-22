@@ -16,7 +16,7 @@ jobs:
     runs-on: ubuntu-latest
     container: ubuntu:26.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install test dependencies
         run: |
           apt-get update -q
@@ -39,7 +39,7 @@ jobs:
           apt-get update -q
           DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
             git ca-certificates
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install build dependencies
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
@@ -50,14 +50,14 @@ jobs:
             | tr -d '\n' | sed 's/,\s*$//')
           DEBIAN_FRONTEND=noninteractive apt-get satisfy -y -q --no-install-recommends "$deps"
       - name: Cache Cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cargo/registry
           key: cargo-${{ hashFiles('guest/Cargo.lock', 'virtiofsd/patches/UPSTREAM_COMMIT', 'cloud-hypervisor/patches/UPSTREAM_COMMIT') }}
           restore-keys: cargo-
       - name: Build ownenv packages
         run: ./debian/build-deb
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: debs-ownenv
           path: dist/*.deb
@@ -73,7 +73,7 @@ jobs:
           apt-get update -q
           DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
             git ca-certificates
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install build dependencies
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
@@ -85,7 +85,7 @@ jobs:
           DEBIAN_FRONTEND=noninteractive apt-get satisfy -y -q --no-install-recommends "$deps"
       - name: Build ownenv-mitmproxy package
         run: ./mitmproxy/build-deb
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: debs-mitmproxy
           path: dist/*.deb
@@ -97,11 +97,11 @@ jobs:
     runs-on: ubuntu-latest
     container: ubuntu:26.04
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: debs-ownenv
           path: dist
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: debs-mitmproxy
           path: dist
@@ -115,7 +115,7 @@ jobs:
         run: |
           (cd dist && sha256sum -- *.deb > SHA256SUMS)
           cat dist/SHA256SUMS
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ownenv-debs
           path: |
@@ -130,7 +130,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: ownenv-debs
           path: dist
