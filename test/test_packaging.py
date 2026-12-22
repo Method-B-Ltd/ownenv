@@ -1,6 +1,7 @@
 """Debian packaging checks: sysusers, polkit, logrotate, AppArmor, triggers, and units."""
 
 import os
+import shutil
 import subprocess
 import textwrap
 import types
@@ -287,6 +288,8 @@ def test_ownenv_package_declares_image_and_seed_runtime_dependencies():
 
 def test_dev_version_stamps_unreleased_and_post_tag_commits(tmp_path):
     """dev-version uses ~git before release, exact version on the tag, +git after."""
+    if not (shutil.which("git") and shutil.which("dpkg-parsechangelog")):
+        pytest.skip("needs git and dpkg-parsechangelog")
     repo = tmp_path / "repo"
     repo.mkdir()
     git = lambda *a: subprocess.check_output(["git", "-C", str(repo), *a], text=True).strip()  # noqa: E731
