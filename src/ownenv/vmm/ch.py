@@ -27,6 +27,7 @@ import socket
 import struct
 import subprocess
 import sys
+import syslog
 import termios
 import time
 import tty
@@ -42,6 +43,7 @@ PTY_FRAME = struct.Struct(">BI")
 PTY_DATA = 0
 PTY_RESIZE = 1
 PTY_EXIT = 2
+MAX_PTY_FRAME = 1 << 20
 
 
 @dataclass(frozen=True)
@@ -126,17 +128,45 @@ def _tty_size(fd: int) -> tuple[int, int]:
     return 24, 80
 
 
-def _recv_exact_sock(sock: socket.socket, n: int) -> bytes | None:
+def _recv_exact_sock(sock: socket.socket, n: int) -> tuple[bytes | None, str | None]:
+    """Read exactly N bytes from SOCK, returning `(data, None)` or `(None, reason)`."""
     buf = bytearray()
     while len(buf) < n:
         try:
             chunk = sock.recv(n - len(buf))
-        except OSError:
-            return None
+        except OSError as exc:
+            return None, f"vsock recv error after {len(buf)}/{n} bytes: {exc}"
         if not chunk:
-            return None
+            if not buf:
+                return None, "vsock EOF from guest agent"
+            return None, f"vsock EOF mid-frame ({len(buf)}/{n} bytes)"
         buf += chunk
-    return bytes(buf)
+    return bytes(buf), None
+
+
+def _write_all_fd(fd: int, data: bytes) -> None:
+    """Write all of DATA to FD, handling short writes, EINTR, and EAGAIN."""
+    view = memoryview(data)
+    while view:
+        try:
+            written = os.write(fd, view)
+        except InterruptedError:
+            continue
+        except BlockingIOError:
+            select.select([], [fd], [])
+            continue
+        if written == 0:
+            raise OSError("short write returned 0 bytes")
+        view = view[written:]
+
+
+def _log_pty_disconnect(name: str, reason: str) -> None:
+    msg = f"ownenv: {name}: PTY disconnected unexpectedly ({reason})"
+    print(msg, file=sys.stderr, flush=True)
+    try:
+        syslog.syslog(syslog.LOG_WARNING, msg)
+    except OSError:
+        pass
 
 
 class CloudHypervisor:
@@ -474,22 +504,46 @@ class CloudHypervisor:
     def stop(self, name: str, grace: int = 20) -> None:
         spec = self._specs.get(name) or self._load_spec(name)
         if self._unit_active(self._vm_unit(name)):
+            poweroff_err: str | None = None
             try:
-                chagent.Agent(str(self._vsock(name))).exec(
+                rc, out = chagent.Agent(str(self._vsock(name))).exec(
                     [
                         "/bin/sh", "-c",
                         "PATH=/run/current-system/sw/bin:/usr/sbin:/usr/bin:/sbin:/bin; "
-                        "exec systemctl poweroff",
+                        "exec systemctl poweroff --no-block",
                     ],
                     timeout=5,
                 )
-            except Exception:
-                pass
+                if rc != 0:
+                    detail = out.decode(errors="replace").strip()
+                    poweroff_err = f"systemctl poweroff exited {rc}" + (
+                        f": {detail}" if detail else ""
+                    )
+            except Exception as exc:
+                poweroff_err = str(exc)
+            if poweroff_err is not None:
+                print(
+                    f"ownenv: {name}: guest poweroff via agent failed ({poweroff_err}); "
+                    f"sending ACPI power button",
+                    file=sys.stderr,
+                )
+                try:
+                    self._api_request(name, "PUT", "vm.power-button")
+                except Exception as pb_exc:
+                    print(
+                        f"ownenv: {name}: ACPI power button failed ({pb_exc})",
+                        file=sys.stderr,
+                    )
             deadline = time.monotonic() + grace
             while self._api(name).exists() and time.monotonic() < deadline:
                 if not self._unit_active(self._vm_unit(name)):
                     break
                 time.sleep(0.5)
+            if self._unit_active(self._vm_unit(name)):
+                print(
+                    f"ownenv: {name}: VM did not power off within {grace}s; force-stopping",
+                    file=sys.stderr,
+                )
 
         self._stop_unit(self._vm_unit(name))
         if spec:
@@ -669,6 +723,7 @@ class CloudHypervisor:
         old_term = termios.tcgetattr(sys.stdin)
         old_winch = signal.signal(signal.SIGWINCH, on_winch) if framed else None
         exit_code = 0
+        disconnect_reason: str | None = None
         try:
             tty.setraw(in_fd)
             s.setblocking(True)
@@ -678,26 +733,53 @@ class CloudHypervisor:
                 r, _, _ = select.select(watch, [], [])
                 if sfd in r:
                     if framed:
-                        raw_hdr = _recv_exact_sock(s, PTY_FRAME.size)
+                        raw_hdr, err = _recv_exact_sock(s, PTY_FRAME.size)
                         if raw_hdr is None:
+                            disconnect_reason = f"reading frame header: {err}"
+                            exit_code = 1
                             break
                         kind, length = PTY_FRAME.unpack(raw_hdr)
-                        payload = _recv_exact_sock(s, length) if length else b""
-                        if payload is None:
+                        if length > MAX_PTY_FRAME:
+                            disconnect_reason = f"oversized frame ({length} > {MAX_PTY_FRAME})"
+                            exit_code = 1
                             break
+                        if length:
+                            payload, err = _recv_exact_sock(s, length)
+                            if payload is None:
+                                disconnect_reason = f"reading frame payload: {err}"
+                                exit_code = 1
+                                break
+                        else:
+                            payload = b""
                         if kind == PTY_DATA:
-                            os.write(out_fd, payload)
-                        elif kind == PTY_EXIT and len(payload) == 4:
-                            (exit_code,) = struct.unpack(">i", payload)
+                            try:
+                                _write_all_fd(out_fd, payload)
+                            except OSError as exc:
+                                disconnect_reason = f"terminal stdout write failed: {exc}"
+                                exit_code = 1
+                                break
+                        elif kind == PTY_EXIT:
+                            if len(payload) == 4:
+                                (exit_code,) = struct.unpack(">i", payload)
+                            else:
+                                disconnect_reason = f"malformed PTY_EXIT frame ({len(payload)} bytes)"
+                                exit_code = 1
                             break
                     else:
                         try:
                             data = s.recv(65536)
-                        except OSError:
+                        except OSError as exc:
+                            disconnect_reason = f"vsock recv error: {exc}"
+                            exit_code = 1
                             break
                         if not data:
                             break
-                        os.write(out_fd, data)
+                        try:
+                            _write_all_fd(out_fd, data)
+                        except OSError as exc:
+                            disconnect_reason = f"terminal stdout write failed: {exc}"
+                            exit_code = 1
+                            break
                 if win_r in r:
                     try:
                         os.read(win_r, 64)
@@ -706,10 +788,17 @@ class CloudHypervisor:
                     nr, nc = _tty_size(in_fd)
                     try:
                         s.sendall(PTY_FRAME.pack(PTY_RESIZE, 4) + struct.pack(">HH", nr, nc))
-                    except OSError:
+                    except OSError as exc:
+                        disconnect_reason = f"vsock sendall failed (resize): {exc}"
+                        exit_code = 1
                         break
                 if in_fd in r:
-                    data = os.read(in_fd, 65536)
+                    try:
+                        data = os.read(in_fd, 65536)
+                    except OSError as exc:
+                        disconnect_reason = f"terminal stdin read failed: {exc}"
+                        exit_code = 1
+                        break
                     if not data:
                         try:
                             s.shutdown(socket.SHUT_WR)
@@ -720,12 +809,16 @@ class CloudHypervisor:
                     elif framed:
                         try:
                             s.sendall(PTY_FRAME.pack(PTY_DATA, len(data)) + data)
-                        except OSError:
+                        except OSError as exc:
+                            disconnect_reason = f"vsock sendall failed (stdin): {exc}"
+                            exit_code = 1
                             break
                     else:
                         try:
                             s.sendall(data)
-                        except OSError:
+                        except OSError as exc:
+                            disconnect_reason = f"vsock sendall failed (stdin): {exc}"
+                            exit_code = 1
                             break
         finally:
             if old_winch is not None:
@@ -734,4 +827,6 @@ class CloudHypervisor:
             os.close(win_r)
             os.close(win_w)
             s.close()
+            if disconnect_reason is not None:
+                _log_pty_disconnect(name, disconnect_reason)
         return exit_code

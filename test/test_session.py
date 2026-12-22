@@ -288,3 +288,54 @@ def test_nested_about_and_pending_changes(roots):
     # Both templates add `user` to the `kvm` group for nested virtualisation.
     assert "usermod -aG kvm user" in (config.SHARE / "templates/ubuntu/provision.sh").read_text()
     assert '"kvm"' in (config.SHARE / "templates/nixos/files/etc/nixos/ownenv.nix").read_text()
+
+
+def test_push_runtime_files_skips_unchanged_binary(tmp_path, monkeypatch):
+    import hashlib
+    from ownenv.vmm import Result
+
+    fake_guest = tmp_path / "ownenv-guest"
+    fake_guest.write_bytes(b"guest-v1")
+    guest_hash = hashlib.sha256(b"guest-v1").hexdigest()
+
+    pushed = {}
+
+    class _FakeBackend:
+        def exec(self, name, *cmd, check=True, timeout=600):
+            return Result(f"{guest_hash}  {image.GUEST_BIN}\n", "", 0)
+
+        def push(self, name, content, dest, mode="0644"):
+            pushed[dest] = (content, mode)
+
+    monkeypatch.setattr(image, "guest_binary", lambda: fake_guest)
+    monkeypatch.setattr(image, "_check_guest_binary", lambda p: None)
+    monkeypatch.setattr(image, "backend", lambda *a, **k: _FakeBackend())
+
+    image.push_runtime_files("demo")
+    assert image.GUEST_BIN not in pushed, "unchanged binary must not be overwritten"
+    assert f"{image.GUEST_LIB}/local-dirs.sh" in pushed
+
+
+def test_push_units_installs_needrestart_override(monkeypatch):
+    from ownenv.config import Template
+    from ownenv.vmm import Result
+
+    pushed = {}
+
+    class _FakeBackend:
+        def exec(self, name, *cmd, check=True, timeout=600):
+            return Result("", "", 0)
+
+        def push(self, name, content, dest, mode="0644"):
+            pushed[dest] = content
+
+    monkeypatch.setattr(image, "backend", lambda *a, **k: _FakeBackend())
+
+    image.push_units("demo", Template.load("ubuntu"))
+    assert image.NEEDRESTART_CONF_PATH in pushed
+    assert "ownenv-ch-agent" in pushed[image.NEEDRESTART_CONF_PATH]
+    assert "ownenv-egress" in pushed[image.NEEDRESTART_CONF_PATH]
+
+    pushed.clear()
+    image.push_units("demo", Template.load("nixos"))
+    assert pushed == {}

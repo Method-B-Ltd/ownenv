@@ -440,13 +440,21 @@ def run(name: str) -> int:
 
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
         try:
-            while all(p.poll() is None for p in eg.procs):
-                if vm.state(name) != RUNNING:
+            stop_reason = None
+            while True:
+                if (rc := eg.mitm.poll()) is not None:
+                    stop_reason = f"egress proxy (mitmdump) exited with {rc}"
+                    break
+                if (rc := eg.listener.poll()) is not None:
+                    stop_reason = f"vsock forwarder (ownenv-vsock) exited with {rc}"
+                    break
+                if (st := vm.state(name)) != RUNNING:
+                    stop_reason = f"VM {name} is no longer running (state={st})"
                     break
                 for s in syncs:
                     s.step()
                 time.sleep(1)
-            print("ownenv: a session process or the VM stopped; stopping", file=sys.stderr)
+            print(f"ownenv: a session process or the VM stopped ({stop_reason}); stopping", file=sys.stderr)
         finally:
             for s in syncs:
                 s.step()

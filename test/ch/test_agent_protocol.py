@@ -173,8 +173,36 @@ def test_vsock_rule_parsing():
     )
 
 
-def test_pty_framed_exit_code_and_data(monkeypatch):
+def _run_pty(monkeypatch, handler, *, argv=("bash",), env=None, size=(24, 80)):
     import os
+    from ownenv.vmm import ch as vmm_ch
+
+    m = _Mock(handler)
+    r_in, w_in = os.pipe()
+    r_out, w_out = os.pipe()
+    logged = []
+    try:
+        backend = vmm_ch.CloudHypervisor()
+        monkeypatch.setattr(backend, "_vsock", lambda name: Path(m.path))
+        monkeypatch.setattr(vmm_ch.sys, "stdin", os.fdopen(r_in, "rb", buffering=0))
+        monkeypatch.setattr(vmm_ch.sys, "stdout", os.fdopen(w_out, "wb", buffering=0))
+        monkeypatch.setattr(vmm_ch.termios, "tcgetattr", lambda fd: [0])
+        monkeypatch.setattr(vmm_ch.termios, "tcsetattr", lambda fd, when, attr: None)
+        monkeypatch.setattr(vmm_ch.tty, "setraw", lambda fd: None)
+        monkeypatch.setattr(vmm_ch, "_tty_size", lambda fd: size)
+        monkeypatch.setattr(vmm_ch.syslog, "syslog", lambda prio, msg: logged.append(msg))
+
+        rc = backend._pty_relay("demo", list(argv), env or {}, "/workspace")
+        vmm_ch.sys.stdout.close()
+        out = os.read(r_out, 4096)
+        return rc, out, logged
+    finally:
+        os.close(w_in)
+        os.close(r_out)
+        m.close()
+
+
+def test_pty_framed_exit_code_and_data(monkeypatch):
     import struct
     from ownenv.vmm import ch as vmm_ch
 
@@ -186,25 +214,94 @@ def test_pty_framed_exit_code_and_data(monkeypatch):
         conn.sendall(vmm_ch.PTY_FRAME.pack(vmm_ch.PTY_DATA, 6) + b"hello\n")
         conn.sendall(vmm_ch.PTY_FRAME.pack(vmm_ch.PTY_EXIT, 4) + struct.pack(">i", 42))
 
-    m = _Mock(handler)
-    r_in, w_in = os.pipe()
-    r_out, w_out = os.pipe()
-    try:
-        backend = vmm_ch.CloudHypervisor()
-        monkeypatch.setattr(backend, "_vsock", lambda name: Path(m.path))
-        monkeypatch.setattr(vmm_ch.sys, "stdin", os.fdopen(r_in, "rb", buffering=0))
-        monkeypatch.setattr(vmm_ch.sys, "stdout", os.fdopen(w_out, "wb", buffering=0))
-        monkeypatch.setattr(vmm_ch.termios, "tcgetattr", lambda fd: [0])
-        monkeypatch.setattr(vmm_ch.termios, "tcsetattr", lambda fd, when, attr: None)
-        monkeypatch.setattr(vmm_ch.tty, "setraw", lambda fd: None)
-        monkeypatch.setattr(vmm_ch, "_tty_size", lambda fd: (30, 120))
+    rc, out, logged = _run_pty(monkeypatch, handler, argv=["false"], env={"K": "V"}, size=(30, 120))
+    assert rc == 42 and out == b"hello\n" and logged == []
+    assert seen_req["framed"] is True
+    assert (seen_req["rows"], seen_req["cols"]) == (30, 120)
 
-        rc = backend._pty_relay("demo", ["false"], {"K": "V"}, "/workspace")
-        assert rc == 42
-        assert seen_req["framed"] is True
-        assert (seen_req["rows"], seen_req["cols"]) == (30, 120)
-        assert os.read(r_out, 64) == b"hello\n"
-    finally:
-        os.close(w_in)
-        os.close(r_out)
-        m.close()
+
+def test_pty_unexpected_eof_logs_and_returns_nonzero(monkeypatch, capsys):
+    from ownenv.vmm import ch as vmm_ch
+
+    def handler(conn, f, req):
+        conn.sendall(b'{"pty":true,"framed":true}\n')
+        conn.sendall(vmm_ch.PTY_FRAME.pack(vmm_ch.PTY_DATA, 3) + b"hey")
+        # Close without PTY_EXIT to simulate guest agent crash/restart.
+
+    rc, out, logged = _run_pty(monkeypatch, handler)
+    assert rc == 1 and out == b"hey"
+    err = capsys.readouterr().err
+    assert "PTY disconnected unexpectedly" in err
+    assert "vsock EOF from guest agent" in err
+    assert len(logged) == 1 and "vsock EOF from guest agent" in logged[0]
+
+
+def test_pty_mid_frame_eof_logs_truncated_counts(monkeypatch, capsys):
+    from ownenv.vmm import ch as vmm_ch
+
+    def handler(conn, f, req):
+        conn.sendall(b'{"pty":true,"framed":true}\n')
+        conn.sendall(vmm_ch.PTY_FRAME.pack(vmm_ch.PTY_DATA, 10) + b"abc")
+
+    rc, _out, logged = _run_pty(monkeypatch, handler)
+    assert rc == 1
+    assert "3/10 bytes" in capsys.readouterr().err
+    assert len(logged) == 1 and "3/10 bytes" in logged[0]
+
+
+def test_write_all_fd_handles_short_writes_and_eagain(monkeypatch):
+    from ownenv.vmm import ch as vmm_ch
+
+    chunks = []
+    calls = {"n": 0}
+
+    def fake_write(fd, view):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise BlockingIOError()
+        piece = bytes(view[:3])
+        chunks.append(piece)
+        return len(piece)
+
+    monkeypatch.setattr(vmm_ch.os, "write", fake_write)
+    monkeypatch.setattr(vmm_ch.select, "select", lambda r, w, x: ([], w, []))
+    vmm_ch._write_all_fd(1, b"abcdefgh")
+    assert b"".join(chunks) == b"abcdefgh"
+
+
+def test_stop_falls_back_to_acpi_power_button(monkeypatch, capsys):
+    from ownenv.vmm import ch as vmm_ch
+
+    backend = vmm_ch.CloudHypervisor()
+    api_calls = []
+    active = {"vm": True}
+
+    def fake_exec(self, argv, **kw):
+        raise chagent.AgentError("agent restarting")
+
+    def fake_api(name, method, endpoint, body=None, timeout=10):
+        api_calls.append((name, method, endpoint))
+        active["vm"] = False
+        return None
+
+    monkeypatch.setattr(chagent.Agent, "exec", fake_exec)
+    monkeypatch.setattr(backend, "_unit_active", lambda unit: active["vm"])
+    monkeypatch.setattr(backend, "_api_request", fake_api)
+    monkeypatch.setattr(backend, "_stop_unit", lambda unit: None)
+    monkeypatch.setattr(backend, "_clean_sockets", lambda name: None)
+    monkeypatch.setattr(backend, "_load_spec", lambda name: None)
+
+    backend.stop("demo", grace=2)
+    assert api_calls == [("demo", "PUT", "vm.power-button")]
+    err = capsys.readouterr().err
+    assert "guest poweroff via agent failed" in err
+    assert "ACPI power button" in err
+
+    # Non-zero exit code from `systemctl poweroff` must also trigger the fallback.
+    api_calls.clear()
+    active["vm"] = True
+    monkeypatch.setattr(chagent.Agent, "exec", lambda self, argv, **kw: (1, b"Failed to connect to bus\n"))
+    backend.stop("demo", grace=2)
+    assert api_calls == [("demo", "PUT", "vm.power-button")]
+    err = capsys.readouterr().err
+    assert "systemctl poweroff exited 1: Failed to connect to bus" in err

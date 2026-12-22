@@ -13,6 +13,7 @@ use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::process::{Command, Stdio};
 use std::thread;
 
@@ -466,9 +467,23 @@ fn op_push(sock: &Sock, req: &Json) {
 }
 
 /// Write via sibling temp file + atomic rename so replacing the running binary avoids ETXTBSY.
+/// Skips rewriting when an existing regular file already has identical bytes so inodes of
+/// running binaries (e.g. `ownenv-guest`) are not unlinked as `(deleted)`.
 fn write_file(path: &str, data: &[u8], mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let p = std::path::Path::new(path);
+    if let Ok(meta) = std::fs::symlink_metadata(p) {
+        if meta.is_file() && meta.len() == data.len() as u64 {
+            if let Ok(existing) = std::fs::read(p) {
+                if existing == data {
+                    if (meta.permissions().mode() & 0o7777) != (mode & 0o7777) {
+                        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode))?;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+    }
     if let Some(parent) = p.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
@@ -554,26 +569,58 @@ fn set_winsize(fd: libc::c_int, rows: u16, cols: u16) {
     }
 }
 
-fn send_pty_frame(fd: libc::c_int, kind: u8, payload: &[u8]) -> bool {
+fn send_pty_frame(fd: libc::c_int, kind: u8, payload: &[u8]) -> std::io::Result<()> {
     let mut hdr = [0u8; 5];
     hdr[0] = kind;
     hdr[1..5].copy_from_slice(&(payload.len() as u32).to_be_bytes());
-    write_all_fd(fd, &hdr) && (payload.is_empty() || write_all_fd(fd, payload))
+    write_all_fd(fd, &hdr)?;
+    if !payload.is_empty() {
+        write_all_fd(fd, payload)?;
+    }
+    Ok(())
 }
 
-fn read_exact_fd(fd: libc::c_int, buf: &mut [u8]) -> bool {
+enum ReadExact {
+    Ok,
+    Eof(usize),
+    Err(std::io::Error),
+}
+
+impl ReadExact {
+    fn describe(&self, what: &str, expected: usize) -> String {
+        match self {
+            ReadExact::Ok => String::new(),
+            ReadExact::Eof(0) => "closed (EOF)".to_string(),
+            ReadExact::Eof(got) => format!("closed mid-{what} ({got}/{expected} bytes)"),
+            ReadExact::Err(err) => format!("{what} read failed: {err}"),
+        }
+    }
+}
+
+fn read_fd(fd: libc::c_int, buf: &mut [u8]) -> std::io::Result<usize> {
+    loop {
+        let r = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if r < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        return Ok(r as usize);
+    }
+}
+
+fn read_exact_fd(fd: libc::c_int, buf: &mut [u8]) -> ReadExact {
     let mut off = 0;
     while off < buf.len() {
-        let r = unsafe { libc::read(fd, buf[off..].as_mut_ptr().cast(), buf.len() - off) };
-        if r < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-            continue;
+        match read_fd(fd, &mut buf[off..]) {
+            Ok(0) => return ReadExact::Eof(off),
+            Ok(n) => off += n,
+            Err(err) => return ReadExact::Err(err),
         }
-        if r <= 0 {
-            return false;
-        }
-        off += r as usize;
     }
-    true
+    ReadExact::Ok
 }
 
 fn op_pty(sock: &Sock, req: &Json) {
@@ -603,14 +650,32 @@ fn op_pty(sock: &Sock, req: &Json) {
         .get("cwd")
         .and_then(Json::as_str)
         .and_then(|s| CString::new(s).ok());
-    let env: Vec<(CString, CString)> = match req.get("env") {
-        Some(e) => e
-            .as_str_map()
-            .into_iter()
-            .filter_map(|(k, v)| Some((CString::new(k).ok()?, CString::new(v).ok()?)))
-            .collect(),
-        None => Vec::new(),
-    };
+    // Pre-build argv and merged envp before fork() so the child stays strictly async-signal-safe.
+    let mut merged_env: Vec<(Vec<u8>, Vec<u8>)> = std::env::vars_os()
+        .map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec()))
+        .collect();
+    if let Some(e) = req.get("env") {
+        for (k, v) in e.as_str_map() {
+            let kb = k.into_bytes();
+            let vb = v.into_bytes();
+            if let Some(existing) = merged_env.iter_mut().find(|(ek, _)| *ek == kb) {
+                existing.1 = vb;
+            } else {
+                merged_env.push((kb, vb));
+            }
+        }
+    }
+    let env_cstrs: Vec<CString> = merged_env
+        .into_iter()
+        .filter_map(|(mut k, v)| {
+            k.push(b'=');
+            k.extend_from_slice(&v);
+            CString::new(k).ok()
+        })
+        .collect();
+    let mut env_ptrs: Vec<*const libc::c_char> = env_cstrs.iter().map(|s| s.as_ptr()).collect();
+    env_ptrs.push(std::ptr::null());
+
     let argv: Vec<CString> = req
         .get("argv")
         .and_then(Json::as_str_vec)
@@ -622,6 +687,8 @@ fn op_pty(sock: &Sock, req: &Json) {
     if argv.is_empty() {
         return note("pty: empty argv");
     }
+    let mut argv_ptrs: Vec<*const libc::c_char> = argv.iter().map(|a| a.as_ptr()).collect();
+    argv_ptrs.push(std::ptr::null());
 
     // SAFETY: child calls only async-signal-safe libc functions and exits.
     let pid = unsafe { libc::fork() };
@@ -646,12 +713,7 @@ fn op_pty(sock: &Sock, req: &Json) {
             if let Some(dir) = cwd.as_ref() {
                 libc::chdir(dir.as_ptr());
             }
-            for (k, v) in &env {
-                libc::setenv(k.as_ptr(), v.as_ptr(), 1);
-            }
-            let mut ptrs: Vec<*const libc::c_char> = argv.iter().map(|a| a.as_ptr()).collect();
-            ptrs.push(std::ptr::null());
-            libc::execvp(ptrs[0], ptrs.as_ptr());
+            libc::execvpe(argv_ptrs[0], argv_ptrs.as_ptr(), env_ptrs.as_ptr());
             libc::_exit(127);
         }
     }
@@ -660,55 +722,75 @@ fn op_pty(sock: &Sock, req: &Json) {
     let sfd = sock.0.as_raw_fd();
     let mut buf = [0u8; BUF];
     let mut host_alive = true;
+    let mut host_lost = |reason: std::fmt::Arguments| {
+        note(format_args!("pty (pid {pid}): {reason}"));
+        host_alive = false;
+        unsafe { libc::kill(pid, libc::SIGHUP) };
+    };
+    const POLL_READY: libc::c_short =
+        libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL;
     'relay: loop {
         let mut fds = [
             libc::pollfd { fd: mfd, events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: sfd, events: libc::POLLIN, revents: 0 },
         ];
         if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
+            note(format_args!("pty (pid {pid}): poll failed: {err}"));
             break;
         }
-        if fds[0].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
-            let n = unsafe { libc::read(mfd, buf.as_mut_ptr().cast(), buf.len()) };
-            if n <= 0 {
-                break;
-            }
-            let ok = if framed {
-                send_pty_frame(sfd, PTY_DATA, &buf[..n as usize])
-            } else {
-                write_all_fd(sfd, &buf[..n as usize])
+        if fds[0].revents & POLL_READY != 0 {
+            let n = match read_fd(mfd, &mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(err) => {
+                    // EIO on the PTY master is normal on Linux once the slave side closes.
+                    if err.raw_os_error() != Some(libc::EIO) {
+                        note(format_args!("pty (pid {pid}): master read failed: {err}"));
+                    }
+                    break;
+                }
             };
-            if !ok {
-                host_alive = false;
+            let res = if framed {
+                send_pty_frame(sfd, PTY_DATA, &buf[..n])
+            } else {
+                write_all_fd(sfd, &buf[..n])
+            };
+            if let Err(err) = res {
+                host_lost(format_args!("vsock write failed: {err}"));
                 break 'relay;
             }
         }
-        if fds[1].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+        if fds[1].revents & POLL_READY != 0 {
             if framed {
                 let mut hdr = [0u8; 5];
-                if !read_exact_fd(sfd, &mut hdr) {
-                    host_alive = false;
-                    unsafe { libc::kill(pid, libc::SIGHUP) };
+                let r = read_exact_fd(sfd, &mut hdr);
+                if !matches!(r, ReadExact::Ok) {
+                    host_lost(format_args!("host vsock {}", r.describe("header", 5)));
                     break;
                 }
                 let kind = hdr[0];
                 let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
                 if len > MAX_PTY_FRAME {
-                    host_alive = false;
-                    unsafe { libc::kill(pid, libc::SIGHUP) };
+                    host_lost(format_args!("oversized host frame ({len} > {MAX_PTY_FRAME})"));
                     break;
                 }
                 let mut payload = vec![0u8; len];
-                if len > 0 && !read_exact_fd(sfd, &mut payload) {
-                    host_alive = false;
-                    unsafe { libc::kill(pid, libc::SIGHUP) };
-                    break;
+                if len > 0 {
+                    let r = read_exact_fd(sfd, &mut payload);
+                    if !matches!(r, ReadExact::Ok) {
+                        host_lost(format_args!("host vsock {}", r.describe("payload", len)));
+                        break;
+                    }
                 }
-                if kind == PTY_DATA && !write_all_fd(mfd, &payload) {
-                    break 'relay;
+                if kind == PTY_DATA {
+                    if let Err(err) = write_all_fd(mfd, &payload) {
+                        note(format_args!("pty (pid {pid}): master write failed: {err}"));
+                        break 'relay;
+                    }
                 } else if kind == PTY_RESIZE && payload.len() == 4 {
                     let rows = u16::from_be_bytes([payload[0], payload[1]]);
                     let cols = u16::from_be_bytes([payload[2], payload[3]]);
@@ -717,22 +799,43 @@ fn op_pty(sock: &Sock, req: &Json) {
                     }
                 }
             } else {
-                let n = unsafe { libc::read(sfd, buf.as_mut_ptr().cast(), buf.len()) };
-                if n <= 0 {
-                    host_alive = false;
-                    unsafe { libc::kill(pid, libc::SIGHUP) };
-                    break;
-                }
-                if !write_all_fd(mfd, &buf[..n as usize]) {
+                let n = match read_fd(sfd, &mut buf) {
+                    Ok(0) => {
+                        host_lost(format_args!("host vsock closed (EOF)"));
+                        break;
+                    }
+                    Ok(n) => n,
+                    Err(err) => {
+                        host_lost(format_args!("host vsock read failed: {err}"));
+                        break;
+                    }
+                };
+                if let Err(err) = write_all_fd(mfd, &buf[..n]) {
+                    note(format_args!("pty (pid {pid}): master write failed: {err}"));
                     break 'relay;
                 }
             }
         }
     }
 
+    if !host_alive {
+        // Close PTY master before waiting so the slave sees hangup immediately.
+        drop(master);
+    }
+
     let mut status: libc::c_int = 0;
-    unsafe {
-        libc::waitpid(pid, &mut status, 0);
+    loop {
+        let wp = unsafe { libc::waitpid(pid, &mut status, 0) };
+        if wp < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        break;
+    }
+    if libc::WIFSIGNALED(status) {
+        note(format_args!(
+            "pty (pid {pid}): child terminated by signal {}",
+            libc::WTERMSIG(status)
+        ));
     }
     if framed && host_alive {
         let code: i32 = if libc::WIFEXITED(status) {
@@ -742,20 +845,32 @@ fn op_pty(sock: &Sock, req: &Json) {
         } else {
             -1
         };
-        send_pty_frame(sfd, PTY_EXIT, &code.to_be_bytes());
+        if let Err(err) = send_pty_frame(sfd, PTY_EXIT, &code.to_be_bytes()) {
+            note(format_args!("pty (pid {pid}): failed to send PTY_EXIT ({code}): {err}"));
+        }
     }
 }
 
-fn write_all_fd(fd: libc::c_int, buf: &[u8]) -> bool {
+fn write_all_fd(fd: libc::c_int, buf: &[u8]) -> std::io::Result<()> {
     let mut off = 0;
     while off < buf.len() {
         let w = unsafe { libc::write(fd, buf[off..].as_ptr().cast(), buf.len() - off) };
-        if w <= 0 {
-            return false;
+        if w < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if w == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "write returned 0 bytes",
+            ));
         }
         off += w as usize;
     }
-    true
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

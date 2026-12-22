@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import fcntl
+import hashlib
 import shlex
 import shutil
 import subprocess
@@ -46,6 +47,14 @@ GUEST_UNITS = (
     "ownenv-local-dirs.service",
 )
 REQUIRED_GUEST_VERBS = ("agent", "forward")
+NEEDRESTART_CONF_PATH = "/etc/needrestart/conf.d/90-ownenv.conf"
+NEEDRESTART_CONF = (
+    "# ownenv: never restart ownenv-ch-agent.service or ownenv-egress.service automatically.\n"
+    "# Interactive session shells run inside ownenv-ch-agent.service's cgroup, so restarting\n"
+    "# it kills the active session.\n"
+    "$nrconf{override_rc}{qr(^ownenv-ch-agent\\.service$)} = 0;\n"
+    "$nrconf{override_rc}{qr(^ownenv-egress\\.service$)} = 0;\n"
+)
 
 
 def _build_vsock_port(settings: Settings) -> int:
@@ -75,18 +84,40 @@ def _check_guest_binary(path: Path) -> None:
         )
 
 
+def _guest_sha256(name: str, paths: list[str]) -> dict[str, str]:
+    """Return `{path: sha256_hex}` for existing files in the guest (best-effort)."""
+    quoted = " ".join(shlex.quote(p) for p in paths)
+    res = backend().exec(
+        name, "/bin/sh", "-c",
+        f"export PATH={GUEST_PATH}; sha256sum {quoted} 2>/dev/null || true",
+        check=False,
+    )
+    hashes: dict[str, str] = {}
+    for line in res.stdout.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2 and len(parts[0]) == 64:
+            hashes[parts[1].lstrip("*")] = parts[0]
+    return hashes
+
+
 def push_runtime_files(name: str) -> None:
-    """Push `ownenv-guest` and `local-dirs.sh` into the guest."""
+    """Push `ownenv-guest` and `local-dirs.sh` into the guest when missing or changed.
+
+    Skipping identical binaries preserves the running agent's inode so
+    `/proc/<pid>/exe` does not become `(deleted)` on every session start.
+    """
     binary = guest_binary()
     _check_guest_binary(binary)
     vm = backend()
-    vm.push(name, binary.read_bytes(), GUEST_BIN, mode="0755")
-    vm.push(
-        name,
-        (SHARE / "guest" / "ownenv-local-dirs.sh").read_text(),
-        f"{GUEST_LIB}/local-dirs.sh",
-        mode="0755",
-    )
+    local_dirs = f"{GUEST_LIB}/local-dirs.sh"
+    items = [
+        (GUEST_BIN, binary.read_bytes()),
+        (local_dirs, (SHARE / "guest" / "ownenv-local-dirs.sh").read_bytes()),
+    ]
+    current = _guest_sha256(name, [p for p, _ in items])
+    for dest, data in items:
+        if current.get(dest) != hashlib.sha256(data).hexdigest():
+            vm.push(name, data, dest, mode="0755")
 
 
 def push_units(name: str, template: Template) -> None:
@@ -95,6 +126,13 @@ def push_units(name: str, template: Template) -> None:
         return
     for unit in GUEST_UNITS:
         _push_unit(name, template, unit)
+    if template.pkg_manager == "apt":
+        vm = backend()
+        has_nr = vm.exec(
+            name, "/bin/sh", "-c", "[ -d /etc/needrestart/conf.d ]", check=False,
+        )
+        if has_nr.returncode == 0:
+            vm.push(name, NEEDRESTART_CONF, NEEDRESTART_CONF_PATH, mode="0644")
 
 
 def _push_unit(name: str, template: Template, unit: str) -> None:
