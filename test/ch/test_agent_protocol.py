@@ -305,3 +305,78 @@ def test_stop_falls_back_to_acpi_power_button(monkeypatch, capsys):
     assert api_calls == [("demo", "PUT", "vm.power-button")]
     err = capsys.readouterr().err
     assert "systemctl poweroff exited 1: Failed to connect to bus" in err
+
+
+def test_title_prefixer_rewrites_osc_0_and_2_across_chunks():
+    from ownenv.vmm.ch import _TitlePrefixer
+
+    p = _TitlePrefixer("proj")
+    stream = (
+        b"\x1b[32mgreen\x1b[0m"
+        b"\x1b]0;user@proj: /workspace\x07"
+        b"\x1b]2;vim\x1b\\"
+        b"\x1b]0;\x07"
+        b"\x1b]0;proj: already prefixed\x07"
+        b"\x1b]8;;https://example.com\x07link\x1b]8;;\x07"
+    )
+    # Feed 1 byte at a time to exercise every chunk boundary.
+    out = b"".join(p.feed(bytes([b])) for b in stream) + p.flush()
+    assert out == (
+        b"\x1b[32mgreen\x1b[0m"
+        b"\x1b]0;proj: user@proj: /workspace\x07"
+        b"\x1b]2;proj: vim\x1b\\"
+        b"\x1b]0;proj\x07"
+        b"\x1b]0;proj: already prefixed\x07"
+        b"\x1b]8;;https://example.com\x07link\x1b]8;;\x07"
+    )
+
+
+def test_title_prefixer_handles_unterminated_and_oversized_titles():
+    from ownenv.vmm.ch import MAX_TITLE_BYTES, _TitlePrefixer
+
+    p = _TitlePrefixer("proj")
+    # ESC followed by CSI inside a title aborts the title without dropping the CSI.
+    assert p.feed(b"\x1b]0;half\x1b[31mred") + p.flush() == b"\x1b]0;half\x1b[31mred"
+
+    big = b"x" * (MAX_TITLE_BYTES + 10)
+    assert p.feed(b"\x1b]0;" + big + b"tail") + p.flush() == b"\x1b]0;proj: " + big + b"tail"
+
+
+def test_pty_relay_pushes_prefixes_and_pops_terminal_title(monkeypatch):
+    import struct
+    from ownenv.vmm import ch as vmm_ch
+
+    def handler(conn, f, req):
+        conn.sendall(b'{"pty":true,"framed":true}\n')
+        conn.sendall(vmm_ch.PTY_FRAME.pack(vmm_ch.PTY_DATA, 10) + b"\x1b]0;shell\x07")
+        conn.sendall(vmm_ch.PTY_FRAME.pack(vmm_ch.PTY_EXIT, 4) + struct.pack(">i", 0))
+
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.setattr(vmm_ch.os, "isatty", lambda fd: True)
+    rc, out, _ = _run_pty(monkeypatch, handler)
+    assert rc == 0
+    assert out == b"\x1b[22;0t\x1b]0;demo\x07\x1b]0;demo: shell\x07\x1b[23;0t"
+
+
+def test_attach_forwards_term_and_colorterm(monkeypatch, tmp_path):
+    from ownenv import cli
+    from ownenv.config import Project
+
+    seen = {}
+
+    class _FakeBackend:
+        def shell(self, name, *, cwd, env, command=None, tty_requested=True):
+            seen["env"] = dict(env)
+            return 0
+
+    monkeypatch.setattr(cli, "backend", lambda: _FakeBackend())
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.setenv("COLORTERM", "truecolor")
+    cli._attach(Project(name="demo", roots=[tmp_path]), None)
+    assert seen["env"]["TERM"] == "xterm-256color"
+    assert seen["env"]["COLORTERM"] == "truecolor"
+
+    monkeypatch.delenv("TERM")
+    monkeypatch.delenv("COLORTERM")
+    cli._attach(Project(name="demo", roots=[tmp_path]), None)
+    assert "TERM" not in seen["env"] and "COLORTERM" not in seen["env"]

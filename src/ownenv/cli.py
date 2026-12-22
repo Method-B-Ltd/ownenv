@@ -221,12 +221,26 @@ def _guest_cwd(project: Project) -> str:
 def _attach(project: Project, command: list[str] | None) -> int:
     """Attach a shell or run COMMAND inside the guest as GUEST_USER with supplementary groups."""
     env = {"HOME": GUEST_HOME, "USER": GUEST_USER, "LOGNAME": GUEST_USER, "PATH": GUEST_PATH}
+    for var in ("TERM", "COLORTERM"):
+        if val := os.environ.get(var):
+            env[var] = val
     argv = ["setpriv", "--reuid", str(GUEST_UID), "--regid", str(GUEST_UID), "--init-groups"]
     if command:
         argv += ["bash", "-lc", 'exec "$@"', "ownenv", *command]
     else:
         argv += ["bash", "-l"]
     return backend().shell(project.name, cwd=_guest_cwd(project), env=env, command=argv)
+
+
+def _write_title(seq: str) -> None:
+    term = os.environ.get("TERM", "")
+    if not (term and term != "dumb" and sys.stdout.isatty()):
+        return
+    try:
+        sys.stdout.write(seq)
+        sys.stdout.flush()
+    except OSError:
+        pass
 
 
 def _ensure_base_image(project: Project) -> None:
@@ -257,31 +271,36 @@ def cmd_up(args: argparse.Namespace) -> int:
         _ensure_base_image(project)
     _warn_if_pending(project)
     unit = systemd.session_unit(project.name)
-    print(f"starting {unit}")
-    proc = systemd.systemctl("start", unit, check=False)
-    if proc.returncode != 0:
-        print(proc.stderr.strip(), file=sys.stderr)
-        print(f"\nlogs: journalctl --user -u {unit} -n 40", file=sys.stderr)
-        return 1
+    _write_title(f"\x1b[22;0t\x1b]0;{project.name}: starting\x07")
     try:
-        with shells.registered(project.name):
-            return _attach(project, args.command)
+        print(f"starting {unit}")
+        proc = systemd.systemctl("start", unit, check=False)
+        if proc.returncode != 0:
+            print(proc.stderr.strip(), file=sys.stderr)
+            print(f"\nlogs: journalctl --user -u {unit} -n 40", file=sys.stderr)
+            return 1
+        try:
+            with shells.registered(project.name):
+                return _attach(project, args.command)
+        finally:
+            others = shells.attached(project.name)
+            if args.keep:
+                print(f"\nsession left running; stop with: ownenv down {project.name}")
+            elif was_running:
+                print(
+                    f"\nsession left running (it was running before this `up`); "
+                    f"stop it with: ownenv down {project.name}"
+                )
+            elif others:
+                pids = ", ".join(f"pid {pid}" for pid, _ in others)
+                print(f"\nsession left running: {len(others)} other shell(s) attached ({pids})")
+                print(f"stop it anyway with: ownenv down {project.name} --force")
+            else:
+                _write_title(f"\x1b]0;{project.name}: stopping\x07")
+                print(f"stopping {unit}")
+                systemd.systemctl("stop", unit, check=False)
     finally:
-        others = shells.attached(project.name)
-        if args.keep:
-            print(f"\nsession left running; stop with: ownenv down {project.name}")
-        elif was_running:
-            print(
-                f"\nsession left running (it was running before this `up`); "
-                f"stop it with: ownenv down {project.name}"
-            )
-        elif others:
-            pids = ", ".join(f"pid {pid}" for pid, _ in others)
-            print(f"\nsession left running: {len(others)} other shell(s) attached ({pids})")
-            print(f"stop it anyway with: ownenv down {project.name} --force")
-        else:
-            print(f"stopping {unit}")
-            systemd.systemctl("stop", unit, check=False)
+        _write_title("\x1b[23;0t")
 
 
 def cmd_shell(args: argparse.Namespace) -> int:

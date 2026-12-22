@@ -314,6 +314,11 @@ def prepare(name: str) -> int:
         vm.boot(name)
     vm.wait_ready(name, timeout=AGENT_WAIT_S)
     image.grow_root_filesystem(name)
+    vm.exec(
+        name, "/bin/sh", "-c",
+        f"export PATH={GUEST_PATH}; hostname {shlex.quote(project.name)}",
+        check=False,
+    )
     if project.nested:
         # Ensure UID 1000 can open /dev/kvm even on pre-existing base images.
         vm.exec(name, "/bin/sh", "-c", f"[ ! -c /dev/kvm ] || chown {GUEST_UID} /dev/kvm", check=False)

@@ -44,6 +44,10 @@ PTY_DATA = 0
 PTY_RESIZE = 1
 PTY_EXIT = 2
 MAX_PTY_FRAME = 1 << 20
+MAX_TITLE_BYTES = 1024
+
+_TITLE_PUSH = b"\x1b[22;0t"
+_TITLE_POP = b"\x1b[23;0t"
 
 
 @dataclass(frozen=True)
@@ -158,6 +162,129 @@ def _write_all_fd(fd: int, data: bytes) -> None:
         if written == 0:
             raise OSError("short write returned 0 bytes")
         view = view[written:]
+
+
+def _supports_title(fd: int) -> bool:
+    term = os.environ.get("TERM", "")
+    return bool(term) and term != "dumb" and os.isatty(fd)
+
+
+class _TitlePrefixer:
+    """Streaming filter that prefixes guest OSC 0/2 terminal titles with `{name}: `."""
+
+    _NORMAL = 0
+    _HEADER = 1
+    _TITLE = 2
+    _TITLE_ESC = 3
+
+    def __init__(self, name: str) -> None:
+        safe = "".join(c for c in name if " " <= c <= "~")
+        self.name = safe.encode("ascii")
+        self._prefix = self.name + b": "
+        self._state = self._NORMAL
+        self._hdr = bytearray()
+        self._code = b""
+        self._title = bytearray()
+
+    def _format(self, title: bytes, term: bytes) -> bytes:
+        if not title:
+            body = self.name
+        elif title == self.name or title.startswith(self._prefix):
+            body = title
+        else:
+            body = self._prefix + title
+        return b"\x1b]" + self._code + b";" + body + term
+
+    def feed(self, data: bytes) -> bytes:
+        if not self.name or not data:
+            return data
+        out = bytearray()
+        i = 0
+        n = len(data)
+        while i < n:
+            if self._state == self._NORMAL:
+                esc = data.find(b"\x1b", i)
+                if esc < 0:
+                    out += data[i:]
+                    break
+                if esc > i:
+                    out += data[i:esc]
+                self._hdr = bytearray(b"\x1b")
+                self._state = self._HEADER
+                i = esc + 1
+            elif self._state == self._HEADER:
+                b = data[i]
+                hlen = len(self._hdr)
+                if (
+                    (hlen == 1 and b == ord("]"))
+                    or (hlen == 2 and b in (ord("0"), ord("2")))
+                    or (hlen == 3 and b == ord(";"))
+                ):
+                    self._hdr.append(b)
+                    i += 1
+                    if len(self._hdr) == 4:
+                        self._code = bytes(self._hdr[2:3])
+                        self._hdr.clear()
+                        self._title.clear()
+                        self._state = self._TITLE
+                else:
+                    out += self._hdr
+                    self._hdr.clear()
+                    self._state = self._NORMAL
+            elif self._state == self._TITLE:
+                bel = data.find(b"\x07", i)
+                esc = data.find(b"\x1b", i)
+                stop = n
+                if bel >= 0:
+                    stop = bel
+                if esc >= 0 and esc < stop:
+                    stop = esc
+                if stop > i:
+                    self._title += data[i:stop]
+                    if len(self._title) > MAX_TITLE_BYTES:
+                        # Unterminated or oversized title: flush prefixed and pass through.
+                        out += self._format(bytes(self._title), b"")
+                        self._title.clear()
+                        self._state = self._NORMAL
+                        i = stop
+                        continue
+                if stop == n:
+                    break
+                if data[stop] == 0x07:
+                    out += self._format(bytes(self._title), b"\x07")
+                    self._title.clear()
+                    self._state = self._NORMAL
+                else:
+                    self._state = self._TITLE_ESC
+                i = stop + 1
+            else:  # _TITLE_ESC
+                b = data[i]
+                if b == ord("\\"):
+                    out += self._format(bytes(self._title), b"\x1b\\")
+                    self._title.clear()
+                    self._state = self._NORMAL
+                    i += 1
+                else:
+                    out += b"\x1b]" + self._code + b";" + self._title
+                    self._title.clear()
+                    self._hdr = bytearray(b"\x1b")
+                    self._state = self._HEADER
+        return bytes(out)
+
+    def flush(self) -> bytes:
+        if self._state == self._HEADER:
+            raw = bytes(self._hdr)
+            self._hdr.clear()
+        elif self._state == self._TITLE:
+            raw = b"\x1b]" + self._code + b";" + bytes(self._title)
+            self._title.clear()
+        elif self._state == self._TITLE_ESC:
+            raw = b"\x1b]" + self._code + b";" + bytes(self._title) + b"\x1b"
+            self._title.clear()
+        else:
+            raw = b""
+        self._state = self._NORMAL
+        return raw
 
 
 def _log_pty_disconnect(name: str, reason: str) -> None:
@@ -724,8 +851,16 @@ class CloudHypervisor:
         old_winch = signal.signal(signal.SIGWINCH, on_winch) if framed else None
         exit_code = 0
         disconnect_reason: str | None = None
+        prefixer = _TitlePrefixer(name) if _supports_title(out_fd) else None
+        if prefixer is not None and not prefixer.name:
+            prefixer = None
         try:
             tty.setraw(in_fd)
+            if prefixer is not None:
+                try:
+                    _write_all_fd(out_fd, _TITLE_PUSH + b"\x1b]0;" + prefixer.name + b"\x07")
+                except OSError:
+                    pass
             s.setblocking(True)
             sfd = s.fileno()
             watch = [in_fd, sfd, win_r] if framed else [in_fd, sfd]
@@ -752,12 +887,15 @@ class CloudHypervisor:
                         else:
                             payload = b""
                         if kind == PTY_DATA:
-                            try:
-                                _write_all_fd(out_fd, payload)
-                            except OSError as exc:
-                                disconnect_reason = f"terminal stdout write failed: {exc}"
-                                exit_code = 1
-                                break
+                            if prefixer is not None:
+                                payload = prefixer.feed(payload)
+                            if payload:
+                                try:
+                                    _write_all_fd(out_fd, payload)
+                                except OSError as exc:
+                                    disconnect_reason = f"terminal stdout write failed: {exc}"
+                                    exit_code = 1
+                                    break
                         elif kind == PTY_EXIT:
                             if len(payload) == 4:
                                 (exit_code,) = struct.unpack(">i", payload)
@@ -774,12 +912,15 @@ class CloudHypervisor:
                             break
                         if not data:
                             break
-                        try:
-                            _write_all_fd(out_fd, data)
-                        except OSError as exc:
-                            disconnect_reason = f"terminal stdout write failed: {exc}"
-                            exit_code = 1
-                            break
+                        if prefixer is not None:
+                            data = prefixer.feed(data)
+                        if data:
+                            try:
+                                _write_all_fd(out_fd, data)
+                            except OSError as exc:
+                                disconnect_reason = f"terminal stdout write failed: {exc}"
+                                exit_code = 1
+                                break
                 if win_r in r:
                     try:
                         os.read(win_r, 64)
@@ -824,6 +965,11 @@ class CloudHypervisor:
             if old_winch is not None:
                 signal.signal(signal.SIGWINCH, old_winch)
             termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_term)
+            if prefixer is not None:
+                try:
+                    _write_all_fd(out_fd, prefixer.flush() + _TITLE_POP)
+                except OSError:
+                    pass
             os.close(win_r)
             os.close(win_w)
             s.close()
