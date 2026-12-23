@@ -1,0 +1,40 @@
+#!/bin/bash
+# Fetch and SHA512-verify the Debian 13 (trixie) generic amd64 cloud image.
+# Usage: fetch.sh <dest-qcow2>
+set -euo pipefail
+
+dest="${1:?usage: fetch.sh <dest-qcow2>}"
+base_url="${OWNENV_DEBIAN_IMAGE_URL:-https://cloud.debian.org/images/cloud/trixie/latest}"
+image="debian-13-generic-amd64.qcow2"
+
+for tool in curl sha512sum awk; do
+    command -v "$tool" >/dev/null 2>&1 || { echo "fetch.sh: missing required tool: $tool" >&2; exit 1; }
+done
+
+mkdir -p "$(dirname "$dest")"
+part="${dest}.part.$$"
+trap 'rm -f "$part"' EXIT
+
+echo "fetching checksums from $base_url/SHA512SUMS"
+expected=$(
+    curl -fsSL "$base_url/SHA512SUMS" \
+        | awk -v img="$image" '{ name = $2; sub(/^\*/, "", name); if (name == img) { print $1; exit } }'
+)
+if [ -z "$expected" ]; then
+    echo "fetch.sh: could not find $image in $base_url/SHA512SUMS" >&2
+    exit 1
+fi
+
+echo "downloading $base_url/$image"
+curl -fL --progress-bar -o "$part" "$base_url/$image"
+
+actual=$(sha512sum "$part" | awk '{print $1}')
+if [ "$actual" != "$expected" ]; then
+    echo "fetch.sh: SHA512 mismatch for $image" >&2
+    echo "  expected: $expected" >&2
+    echo "  actual:   $actual" >&2
+    exit 1
+fi
+
+mv -f "$part" "$dest"
+trap - EXIT

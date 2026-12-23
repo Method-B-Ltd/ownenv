@@ -237,10 +237,42 @@ def _push_files(name: str, tree: Path) -> None:
         print(f"  file {dest}")
 
 
+def source_disk_path(template: str) -> Path:
+    return chimage.cache_dir(f"{template}-source") / "base.qcow2"
+
+
+def fetch_source(template: str | None = None, *, force: bool = False) -> Path:
+    """Fetch or build TEMPLATE's source qcow2 using its `fetch.sh` script."""
+    settings = Settings.load()
+    tmpl = Template.load(template or settings.default_template)
+    dest = source_disk_path(tmpl.name)
+    if dest.exists() and not force:
+        print(f"source image for {tmpl.name} already present: {dest} (use --force to re-fetch)")
+        return dest
+    if tmpl.fetch is None:
+        raise VmmError(
+            f"template {tmpl.name!r} has no fetch.sh.\n"
+            f"Place a self-booting {tmpl.source_image} cloud image at {dest}."
+        )
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    res = subprocess.run(["bash", str(tmpl.fetch), str(dest)])
+    if res.returncode != 0:
+        raise VmmError(
+            f"fetching source image for {tmpl.name!r} failed ({tmpl.fetch} exited {res.returncode})"
+        )
+    if not dest.is_file():
+        raise VmmError(f"{tmpl.fetch} exited 0 but did not create {dest}")
+    print(f"source image ready: {dest}")
+    return dest
+
+
 def _source_disk(template: str, tmpl: Template) -> Path:
-    disk = chimage.cache_dir(f"{template}-source") / "base.qcow2"
+    disk = source_disk_path(template)
     if disk.exists():
         return disk
+    if tmpl.fetch is not None:
+        print(f"no source image for template {template!r}; fetching via {tmpl.fetch}")
+        return fetch_source(template)
     raise VmmError(
         f"no source image for template {template!r} (looked for {disk}).\n"
         f"Place a self-booting {tmpl.source_image} cloud image there."

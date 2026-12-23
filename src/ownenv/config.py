@@ -214,6 +214,14 @@ class Template:
         return self.dir / "provision.sh"
 
     @property
+    def fetch(self) -> Path | None:
+        """Optional host script that fetches or builds this template's source qcow2."""
+        if self.dir is None:
+            return None
+        f = self.dir / "fetch.sh"
+        return f if f.is_file() else None
+
+    @property
     def files(self) -> Path:
         """Tree copied into the guest before provisioning."""
         assert self.dir is not None

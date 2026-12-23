@@ -39,6 +39,7 @@ COMPLETERS: dict[tuple[str, str], str] = {
     ("init", "--path"): "dir",
     ("init", "--template"): "template",
     ("init", "--module"): "module_delta",
+    ("fetch", "template"): "template",
     ("build", "target"): "template_or_project",
     ("build", "--modules"): "module_delta_csv",
     ("shell", "project"): "running_project",

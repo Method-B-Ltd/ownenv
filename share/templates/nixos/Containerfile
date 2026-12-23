@@ -1,10 +1,11 @@
 # Build a NixOS hybrid (UEFI + BIOS) cloud-init source qcow2 for
-# `ownenv build nixos` in a single `podman build` step.
+# `ownenv build nixos` in a single `podman build` step (invoked by
+# `ownenv fetch nixos` / `share/templates/nixos/fetch.sh`).
 #
 #   podman build \
 #     --device /dev/kvm --group-add keep-groups \
 #     -o type=local,dest="$HOME/.local/share/ownenv/ch/base/nixos-source" \
-#     scripts/nixos-source
+#     share/templates/nixos
 #
 # Override the nixpkgs branch with `--build-arg CHANNEL=nixos-25.11` (default:
 # `nixos-26.05`). --device /dev/kvm --group-add keep-groups passes KVM into

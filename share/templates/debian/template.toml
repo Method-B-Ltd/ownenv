@@ -1,0 +1,5 @@
+source_image = "Debian 13 (trixie)"
+os_family = "debian"
+pkg_manager = "apt"
+requires = ["debian-repos"]
+build_disk = "10GiB"

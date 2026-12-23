@@ -121,7 +121,7 @@ def test_extract_spec_covers_all_public_commands_and_excludes_internal_verbs():
     specs = {s.name: s for s in completion.extract_spec()}
     for verb in cli.INTERNAL_VERBS:
         assert verb not in specs
-    assert {"init", "build", "up", "shell", "down", "reload", "rm", "reset",
+    assert {"init", "fetch", "build", "up", "shell", "down", "reload", "rm", "reset",
             "status", "list", "modules", "cache", "clean", "setup", "edit", "host"} <= set(specs)
     assert [c.name for c in specs["host"].subcommands] == ["host allow", "host deny", "host mute"]
     assert specs["up"].takes_command and specs["shell"].takes_command
@@ -229,6 +229,8 @@ def test_double_dash_stops_completion_for_guest_commands(env_fixture):
 
 def test_edit_and_host_nested_completions(env_fixture):
     complete = env_fixture["complete"]
+    assert sorted(complete(["ownenv", "fetch", ""])) == ["custom", "nixos", "ubuntu"]
+    assert set(complete(["ownenv", "fetch", "-"])) == {"--force"}
     assert set(complete(["ownenv", "edit", ""])) == {"alpha", "beta"}
     assert sorted(complete(["ownenv", "host", ""])) == ["allow", "deny", "mute"]
     assert complete(["ownenv", "host", "al"]) == ["allow"]

@@ -628,6 +628,11 @@ def build_parser() -> argparse.ArgumentParser:
     i.add_argument("--force", action="store_true")
     i.set_defaults(func=cmd_init)
 
+    f = sub.add_parser("fetch", help="fetch or build a template's source cloud image")
+    f.add_argument("template", nargs="?", default=None, help="template name (defaults to config.toml)")
+    f.add_argument("--force", action="store_true", help="re-fetch even if the source image exists")
+    f.set_defaults(func=lambda a: (image.fetch_source(a.template, force=a.force), 0)[1])
+
     b = sub.add_parser("build", help="build and publish a base image")
     b.add_argument("target", nargs="?", default=None, help="template or project name")
     b.add_argument(
