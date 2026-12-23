@@ -28,6 +28,7 @@ override_dh_auto_build: $(CARGO_HOME)/config.toml
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra $(LDFLAGS) \
 	    -o debian/generated/ownenv-cache-watchdog share/cache/ownenv-cache-watchdog.c
 	PYTHONPATH=src debian/render-units /usr/bin/ownenv debian/generated
+	PYTHONPATH=src debian/render-completion /usr/share/ownenv debian/generated/ownenv
 
 override_dh_strip:
 	# Exclude CLOUDHV.fd: it is a prebuilt PVH ELF without sections that strip rejects.

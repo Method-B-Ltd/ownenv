@@ -1,0 +1,20 @@
+#!/usr/bin/env python3
+"""Write the bash completion script for the package, using ownenv's own renderer.
+
+    debian/render-completion <share-dir> <out-file>
+
+Mirrors `debian/render-units` so the deb and a source checkout render the same
+completion script from `ownenv.cli.build_parser()`.
+"""
+import sys
+from pathlib import Path
+
+from ownenv.completion import render_bash
+
+if len(sys.argv) != 3:
+    sys.exit(__doc__)
+share_dir, out_file = sys.argv[1], Path(sys.argv[2])
+out_file.parent.mkdir(parents=True, exist_ok=True)
+out_file.write_text(render_bash(share_dir))
+out_file.chmod(0o644)
+print(f"render-completion: {out_file}")

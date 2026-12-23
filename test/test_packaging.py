@@ -259,6 +259,26 @@ def test_the_deb_renders_units_the_same_way_setup_does():
     )
 
 
+def test_the_deb_renders_bash_completion_the_same_way_setup_does(tmp_path):
+    """Both `ownenv setup` and `debian/rules` render bash completion via `render_bash()`."""
+    from ownenv.completion import render_bash
+
+    renderer = DEBIAN / "render-completion"
+    assert os.access(renderer, os.X_OK), "debian/render-completion must be executable"
+
+    out = tmp_path / "ownenv"
+    env = {**os.environ, "PYTHONPATH": str(DEBIAN.parent / "src")}
+    subprocess.run([str(renderer), "/usr/share/ownenv", str(out)], env=env, check=True)
+    assert out.read_text() == render_bash("/usr/share/ownenv")
+    assert (out.stat().st_mode & 0o777) == 0o644
+    assert not out.read_text().startswith("#!")
+
+    rules = (DEBIAN / "rules").read_text()
+    assert "render-completion" in rules, "debian/rules must use the shared completion renderer"
+    install = (DEBIAN / "ownenv.install").read_text()
+    assert "debian/generated/ownenv usr/share/bash-completion/completions/" in install
+
+
 def test_rm_and_clean_can_reach_the_build_vm():
     """`ownenv rm` and `ownenv clean` handle `ownenv-build` without a project config."""
     import inspect

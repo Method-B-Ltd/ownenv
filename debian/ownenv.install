@@ -4,3 +4,4 @@ share/modules usr/share/ownenv/
 share/templates usr/share/ownenv/
 guest/target/release/ownenv-guest usr/lib/ownenv/
 debian/generated/ownenv@.service usr/lib/systemd/user/
+debian/generated/ownenv usr/share/bash-completion/completions/

@@ -8,7 +8,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import access, cache, systemd
+from . import access, cache, completion, systemd
 from .config import (
     CACHE_DIR,
     CONFIG_DIR,
@@ -24,6 +24,7 @@ from .config import (
 )
 
 PACKAGED_UNITS = Path("/usr/lib/systemd/user")
+PACKAGED_COMPLETIONS = Path("/usr/share/bash-completion/completions")
 
 DEFAULT_CONFIG = """\
 # ownenv global settings.
@@ -145,6 +146,12 @@ def user_setup(force: bool = False) -> int:
         bin_path = shutil.which("ownenv") or str(Path.home() / ".local/bin/ownenv")
         print(_write(unit_dir / unit, render_units(bin_path)[unit], force=True))
     systemd.systemctl("daemon-reload", check=False)
+
+    comp_dir = DATA_DIR.parent / "bash-completion/completions"
+    if not FROM_CHECKOUT and (PACKAGED_COMPLETIONS / "ownenv").exists():
+        print(f"  packaged bash completion ({PACKAGED_COMPLETIONS / 'ownenv'})")
+    else:
+        print(_write(comp_dir / "ownenv", completion.render_bash(str(SHARE)), force=True))
 
     ready = _ch_setup() and _access_report()
     print("\nStill to do:")

@@ -472,6 +472,9 @@ def _cache_status() -> int:
     return 0
 
 
+INTERNAL_VERBS = ("session-prepare", "session-run", "session-teardown")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="ownenv", description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -558,7 +561,7 @@ def build_parser() -> argparse.ArgumentParser:
         func=cmd_clean
     )
 
-    for verb in ("session-prepare", "session-run", "session-teardown"):
+    for verb in INTERNAL_VERBS:
         sp = sub.add_parser(verb, help="(internal; invoked by ownenv@.service)")
         sp.add_argument("name")
         sp.set_defaults(func=lambda a, v=verb: getattr(
