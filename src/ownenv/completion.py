@@ -26,11 +26,14 @@ VALID_KINDS = frozenset({
     "template_or_project",
     "module_delta",
     "module_delta_csv",
+    "denied_host",
+    "allowed_host",
 })
 
 # Explicit completer kinds for value-taking options and positionals that
 # argparse cannot infer on its own. Keys are `(subcommand, option_or_dest)`,
-# using the longest option string for flags (e.g. `"--path"`).
+# using the longest option string for flags (e.g. `"--path"`) and space-joined
+# names for nested subcommands (e.g. `"host allow"`).
 COMPLETERS: dict[tuple[str, str], str] = {
     ("init", "name"): "none",
     ("init", "--path"): "dir",
@@ -42,6 +45,9 @@ COMPLETERS: dict[tuple[str, str], str] = {
     ("down", "project"): "running_project",
     ("reload", "project"): "running_project",
     ("rm", "project"): "project_or_build",
+    ("host allow", "host"): "denied_host",
+    ("host deny", "host"): "allowed_host",
+    ("host mute", "host"): "denied_host",
 }
 
 # Convention defaults for positional dest names not overridden in COMPLETERS.
@@ -57,6 +63,11 @@ class CommandSpec:
     option_kinds: dict[str, str]
     positional_kinds: tuple[str, ...]
     takes_command: bool
+    subcommands: tuple[CommandSpec, ...] = ()
+
+    @property
+    def bash_key(self) -> str:
+        return self.name.replace(" ", ":")
 
 
 def _resolve_kind(
@@ -84,6 +95,49 @@ def _resolve_kind(
     return kind
 
 
+def _extract_command(
+    name: str,
+    sub: argparse.ArgumentParser,
+    seen: set[tuple[str, str]],
+) -> CommandSpec:
+    options: list[str] = []
+    option_kinds: dict[str, str] = {}
+    positional_kinds: list[str] = []
+    subcommands: list[CommandSpec] = []
+    takes_command = False
+
+    for action in sub._actions:
+        if isinstance(action, argparse._HelpAction):
+            continue
+        if isinstance(action, argparse._SubParsersAction):
+            for child_name, child_parser in sorted(action.choices.items()):
+                subcommands.append(
+                    _extract_command(f"{name} {child_name}", child_parser, seen)
+                )
+            continue
+        if action.option_strings:
+            options.extend(action.option_strings)
+            if action.nargs != 0:
+                canonical = max(action.option_strings, key=len)
+                kind = _resolve_kind(name, canonical, action, seen, is_positional=False)
+                for opt in action.option_strings:
+                    option_kinds[opt] = kind
+        elif action.dest == "command":
+            takes_command = True
+        else:
+            kind = _resolve_kind(name, action.dest, action, seen, is_positional=True)
+            positional_kinds.append(kind)
+
+    return CommandSpec(
+        name=name,
+        options=tuple(options),
+        option_kinds=option_kinds,
+        positional_kinds=tuple(positional_kinds),
+        takes_command=takes_command,
+        subcommands=tuple(subcommands),
+    )
+
+
 def extract_spec(parser: argparse.ArgumentParser | None = None) -> list[CommandSpec]:
     """Extract completion metadata from `build_parser()` and validate `COMPLETERS`."""
     parser = parser or cli.build_parser()
@@ -92,39 +146,11 @@ def extract_spec(parser: argparse.ArgumentParser | None = None) -> list[CommandS
     )
     internal = set(cli.INTERNAL_VERBS)
     seen: set[tuple[str, str]] = set()
-    specs: list[CommandSpec] = []
-
-    for name, sub in sorted(subparsers_action.choices.items()):
-        if name in internal:
-            continue
-        options: list[str] = []
-        option_kinds: dict[str, str] = {}
-        positional_kinds: list[str] = []
-        takes_command = False
-
-        for action in sub._actions:
-            if isinstance(action, argparse._HelpAction):
-                continue
-            if action.option_strings:
-                options.extend(action.option_strings)
-                if action.nargs != 0:
-                    canonical = max(action.option_strings, key=len)
-                    kind = _resolve_kind(name, canonical, action, seen, is_positional=False)
-                    for opt in action.option_strings:
-                        option_kinds[opt] = kind
-            elif action.dest == "command":
-                takes_command = True
-            else:
-                kind = _resolve_kind(name, action.dest, action, seen, is_positional=True)
-                positional_kinds.append(kind)
-
-        specs.append(CommandSpec(
-            name=name,
-            options=tuple(options),
-            option_kinds=option_kinds,
-            positional_kinds=tuple(positional_kinds),
-            takes_command=takes_command,
-        ))
+    specs = [
+        _extract_command(name, sub, seen)
+        for name, sub in sorted(subparsers_action.choices.items())
+        if name not in internal
+    ]
 
     if stale := sorted(set(COMPLETERS) - seen):
         formatted = ", ".join(f"{c} {k}" for c, k in stale)
@@ -133,28 +159,49 @@ def extract_spec(parser: argparse.ArgumentParser | None = None) -> list[CommandS
     return specs
 
 
+def _iter_all_specs(specs: list[CommandSpec]) -> list[CommandSpec]:
+    out: list[CommandSpec] = []
+    for s in specs:
+        out.append(s)
+        out.extend(s.subcommands)
+    return out
+
+
 def _render_tables(specs: list[CommandSpec]) -> str:
     commands = " ".join(s.name for s in specs)
+    all_specs = _iter_all_specs(specs)
 
-    opt_lines = [
-        f"        {s.name}) printf '%s\\n' {' '.join(shlex.quote(o) for o in s.options)} ;;"
+    subcmd_lines = [
+        f"        {s.bash_key}) printf '%s\\n' "
+        f"{' '.join(shlex.quote(c.name.split()[-1]) for c in s.subcommands)} ;;"
         for s in specs
+        if s.subcommands
+    ]
+    opt_lines = [
+        f"        {s.bash_key}) printf '%s\\n' {' '.join(shlex.quote(o) for o in s.options)} ;;"
+        for s in all_specs
         if s.options
     ]
     opt_kind_lines = [
-        f"        {s.name}:{opt}) printf '%s\\n' {shlex.quote(kind)} ;;"
-        for s in specs
+        f"        {s.bash_key}:{opt}) printf '%s\\n' {shlex.quote(kind)} ;;"
+        for s in all_specs
         for opt, kind in sorted(s.option_kinds.items())
     ]
     pos_kind_lines = [
-        f"        {s.name}:{idx}) printf '%s\\n' {shlex.quote(kind)} ;;"
-        for s in specs
+        f"        {s.bash_key}:{idx}) printf '%s\\n' {shlex.quote(kind)} ;;"
+        for s in all_specs
         for idx, kind in enumerate(s.positional_kinds)
     ]
-    cmd_passthrough = "|".join(s.name for s in specs if s.takes_command)
+    cmd_passthrough = "|".join(s.bash_key for s in all_specs if s.takes_command)
 
     lines = [
         f"_ownenv_commands={shlex.quote(commands)}",
+        "",
+        "_ownenv_subcommands() {",
+        '    case "$1" in',
+        *subcmd_lines,
+        "    esac",
+        "}",
         "",
         "_ownenv_cmd_opts() {",
         '    case "$1" in',
@@ -282,6 +329,41 @@ _ownenv_modules() {{
     done
 }}
 
+_ownenv_denied_hosts() {{
+    local dir="${{XDG_STATE_HOME:-$HOME/.local/state}}/ownenv/log"
+    local -A seen=()
+    local f _ts verdict host _rest
+    for f in "$dir"/*.log; do
+        [[ -f "$f" ]] || continue
+        while read -r _ts verdict host _rest; do
+            [[ "$verdict" == "DENY" && -n "$host" && "$host" != "-" ]] || continue
+            if [[ -z "${{seen[$host]+x}}" ]]; then
+                seen["$host"]=1
+                printf '%s\\n' "$host"
+            fi
+        done < "$f"
+    done
+}}
+
+_ownenv_allowed_hosts() {{
+    local cfg="${{XDG_CONFIG_HOME:-$HOME/.config}}/ownenv"
+    local -A seen=()
+    local f line host
+    for f in "$cfg/egress-allow.list" "$cfg/projects"/*.allow.list; do
+        [[ -f "$f" ]] || continue
+        while IFS= read -r line; do
+            line="${{line%%#*}}"
+            read -r host _ <<< "$line"
+            host="${{host,,}}"
+            [[ -n "$host" ]] || continue
+            if [[ -z "${{seen[$host]+x}}" ]]; then
+                seen["$host"]=1
+                printf '%s\\n' "$host"
+            fi
+        done < "$f"
+    done
+}}
+
 _ownenv_complete_module_delta() {{
     local cur="$1" prefix="$2"
     local sign="" stem="$cur"
@@ -376,6 +458,16 @@ _ownenv_complete_kind() {{
         module_delta_csv)
             _ownenv_complete_module_delta_csv "$cur" "$prefix"
             ;;
+        denied_host)
+            while IFS= read -r item; do
+                [[ "$item" == "$cur"* ]] && COMPREPLY+=("${{prefix}}${{item}}")
+            done < <(_ownenv_denied_hosts)
+            ;;
+        allowed_host)
+            while IFS= read -r item; do
+                [[ "$item" == "$cur"* ]] && COMPREPLY+=("${{prefix}}${{item}}")
+            done < <(_ownenv_allowed_hosts)
+            ;;
     esac
 }}
 
@@ -391,8 +483,20 @@ _ownenv() {{
     fi
 
     local cmd="${{COMP_WORDS[1]}}"
-    local pos_idx=0 has_all=0
-    local i=2 w kind
+    local start_idx=2
+    local subs
+    subs="$(_ownenv_subcommands "$cmd")"
+    if [[ -n "$subs" ]]; then
+        if (( COMP_CWORD == 2 )); then
+            mapfile -t COMPREPLY < <(compgen -W "$subs" -- "$cur")
+            return 0
+        fi
+        cmd="${{cmd}}:${{COMP_WORDS[2]}}"
+        start_idx=3
+    fi
+
+    local pos_idx=0 has_all=0 has_global=0
+    local i="$start_idx" w kind
     while (( i < COMP_CWORD )); do
         w="${{COMP_WORDS[i]}}"
         if [[ "$w" == "--" ]]; then
@@ -417,6 +521,7 @@ _ownenv() {{
         fi
         if [[ "$w" == -* ]]; then
             [[ "$cmd" == "reload" && "$w" == "--all" ]] && has_all=1
+            [[ "$cmd" == host:* && ( "$w" == "--global" || "$w" == "-g" ) ]] && has_global=1
             (( i++ ))
             continue
         fi
@@ -470,6 +575,9 @@ _ownenv() {{
     fi
 
     kind="$(_ownenv_pos_kind "$cmd" "$pos_idx")"
+    if (( has_global )) && [[ "$kind" == "project" ]]; then
+        return 0
+    fi
     if [[ -n "$kind" ]]; then
         _ownenv_complete_kind "$kind" "$cur" ""
     fi

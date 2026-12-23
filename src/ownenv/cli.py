@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import argparse
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 from . import access, cache, chimage, egress, image, modules, session, setup, shells, systemd
 from .config import (
+    CONFIG_DIR,
     GUEST_HOME,
     GUEST_PATH,
     GUEST_UID,
@@ -312,6 +315,28 @@ def cmd_shell(args: argparse.Namespace) -> int:
         return _attach(project, args.command)
 
 
+def _reload_project(project: Project, settings: Settings) -> tuple[set[str], set[str]]:
+    live = live_allowlist(project.name)
+    before = egress.allowlist_hosts(live.read_text()) if live.exists() else set()
+    after = egress.allowlist_hosts(
+        write_allowlist(
+            project.name,
+            project_allow_files(project.name),
+            extra_text=project_allow_text(project.name, settings),
+        )
+    )
+    return before, after
+
+
+def _reload_active_sessions(settings: Settings) -> list[str]:
+    reloaded: list[str] = []
+    for project in Project.all():
+        if systemd.session_active(project.name):
+            _reload_project(project, settings)
+            reloaded.append(project.name)
+    return reloaded
+
+
 def cmd_reload(args: argparse.Namespace) -> int:
     if args.all:
         targets = [p for p in Project.all() if systemd.session_active(p.name)]
@@ -323,21 +348,125 @@ def cmd_reload(args: argparse.Namespace) -> int:
 
     settings = Settings.load()
     for project in targets:
-        live = live_allowlist(project.name)
-        before = egress.allowlist_hosts(live.read_text()) if live.exists() else set()
-        after = egress.allowlist_hosts(
-            write_allowlist(
-                project.name,
-                project_allow_files(project.name),
-                extra_text=project_allow_text(project.name, settings),
-            )
-        )
+        before, after = _reload_project(project, settings)
         if after != before:
             print(f"{project.name}: {egress.host_diff(after, before)}")
         else:
             print(f"{project.name}: no change ({len(after)} hosts)")
         if not systemd.session_active(project.name):
             print("  (not running -- its next `ownenv up` would have done this)", file=sys.stderr)
+    return 0
+
+
+def _editor_argv() -> list[str]:
+    for var in ("VISUAL", "EDITOR"):
+        if raw := os.environ.get(var, "").strip():
+            if argv := shlex.split(raw):
+                return argv
+    for candidate in ("sensible-editor", "nano", "vi"):
+        if found := shutil.which(candidate):
+            return [found]
+    raise ConfigError("no editor found; set $VISUAL or $EDITOR")
+
+
+def cmd_edit(args: argparse.Namespace) -> int:
+    if args.project:
+        name = args.project
+        path = PROJECTS_DIR / f"{name}.toml"
+        if not path.exists():
+            raise ConfigError(f"no such project {name!r} ({path} does not exist)")
+    else:
+        proj = Project.for_cwd()
+        name, path = proj.name, proj.config_path
+
+    editor = _editor_argv()
+    before = path.read_bytes()
+    try:
+        proc = subprocess.run([*editor, str(path)])
+    except OSError as exc:
+        raise ConfigError(f"cannot run editor {editor[0]!r}: {exc}") from None
+    if proc.returncode != 0:
+        return proc.returncode
+
+    project = Project.load(name)
+    project.check()
+    print(f"no changes to {path}" if path.read_bytes() == before else f"saved {path}")
+    _warn_if_pending(project)
+    return 0
+
+
+def cmd_host(args: argparse.Namespace) -> int:
+    if args.is_global and args.project:
+        raise ConfigError("cannot combine --global with a project name")
+    host = egress.normalize_host_pattern(args.host)
+    project = None if args.is_global else _resolve(args.project)
+    settings = Settings.load()
+
+    if args.host_action == "mute":
+        path = (
+            CONFIG_DIR / "egress-mute.list"
+            if args.is_global else PROJECTS_DIR / f"{project.name}.mute.list"
+        )
+        if egress.add_list_entry(path, host):
+            print(f"muted {host} in {path} (still denied; hidden from status recent denials)")
+        else:
+            print(f"{host} is already muted in {path}")
+        return 0
+
+    path = (
+        CONFIG_DIR / "egress-allow.list"
+        if args.is_global else PROJECTS_DIR / f"{project.name}.allow.list"
+    )
+
+    if args.host_action == "allow":
+        if egress.add_list_entry(path, host):
+            print(f"allowed {host} in {path}")
+        else:
+            print(f"{host} is already in {path}")
+        if args.is_global:
+            if reloaded := _reload_active_sessions(settings):
+                print(f"reloaded running session(s): {', '.join(reloaded)}")
+        elif systemd.session_active(project.name):
+            before, after = _reload_project(project, settings)
+            detail = egress.host_diff(after, before) or "no change"
+            print(f"{project.name}: reloaded ({detail})")
+        return 0
+
+    # args.host_action == "deny"
+    removed = egress.remove_list_entry(path, host)
+    if args.is_global:
+        if removed:
+            print(f"removed {host} from {path}")
+            if reloaded := _reload_active_sessions(settings):
+                print(f"reloaded running session(s): {', '.join(reloaded)}")
+        if path.exists():
+            still = sorted(
+                p for p in egress.allowlist_hosts(path.read_text(encoding="utf-8"))
+                if egress.host_matches(host, p)
+            )
+            if still:
+                print(
+                    f"ownenv: {host} is still matched in {path} by: {', '.join(still)}",
+                    file=sys.stderr,
+                )
+                return 1
+        if not removed:
+            print(f"{host} is not in {path}")
+        return 0
+
+    if removed:
+        print(f"removed {host} from {path}")
+        if systemd.session_active(project.name):
+            before, after = _reload_project(project, settings)
+            detail = egress.host_diff(after, before) or "no change"
+            print(f"{project.name}: reloaded ({detail})")
+    if remaining := egress.allow_sources(host, project.name, settings):
+        print(f"ownenv: {host} is still allowed for {project.name} by:", file=sys.stderr)
+        for src in remaining:
+            print(f"  {src}", file=sys.stderr)
+        return 1
+    if not removed:
+        print(f"{host} is already denied for {project.name}")
     return 0
 
 
@@ -539,6 +668,26 @@ def build_parser() -> argparse.ArgumentParser:
     rl.add_argument("project", nargs="?")
     rl.add_argument("--all", action="store_true", help="every running session")
     rl.set_defaults(func=cmd_reload)
+
+    ed = sub.add_parser("edit", help="edit a project's config in $EDITOR and validate it")
+    ed.add_argument("project", nargs="?")
+    ed.set_defaults(func=cmd_edit)
+
+    ho = sub.add_parser("host", help="manage egress host allow/mute rules")
+    ho_sub = ho.add_subparsers(dest="host_action", required=True)
+    for action, help_text in (
+        ("allow", "allow egress to a host (and reload if running)"),
+        ("deny", "remove a host from the allowlist (and reload if running)"),
+        ("mute", "hide a denied host from status recent denials"),
+    ):
+        ha = ho_sub.add_parser(action, help=help_text)
+        ha.add_argument("host", help="hostname or wildcard (e.g. api.example.com or *.example.com)")
+        ha.add_argument("project", nargs="?")
+        ha.add_argument(
+            "--global", "-g", dest="is_global", action="store_true",
+            help="edit the global list instead of one project's",
+        )
+        ha.set_defaults(func=cmd_host)
 
     dn = sub.add_parser("down", help="stop a session")
     dn.add_argument("project", nargs="?")

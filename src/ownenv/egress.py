@@ -20,6 +20,7 @@ from .config import (
     CONFIG_DIR,
     DATA_DIR,
     GUEST_EXPOSE_VSOCK_PORT,
+    HOSTNAME_RE,
     LOG_DIR,
     PROJECTS_DIR,
     SHARE,
@@ -137,6 +138,93 @@ def allowlist_hosts(text: str) -> set[str]:
         for line in text.splitlines()
         if line.split("#", 1)[0].strip()
     }
+
+
+def normalize_host_pattern(raw: str) -> str:
+    """Validate and normalize an allowlist/mute host pattern (`example.com` or `*.example.com`)."""
+    host = raw.strip().lower()
+    base = host[2:] if host.startswith("*.") else host
+    if not HOSTNAME_RE.match(base):
+        raise ConfigError(
+            f"invalid host pattern {raw!r}: use a hostname like 'example.com' "
+            f"or '*.example.com' (no scheme, port, or path)"
+        )
+    return host
+
+
+def host_matches(host: str, pattern: str) -> bool:
+    """True if HOST (exact or `*.base`) is matched by allowlist/mute PATTERN."""
+    if host == pattern:
+        return True
+    if pattern.startswith("*."):
+        base = pattern[2:]
+        target = host[2:] if host.startswith("*.") else host
+        return target == base or target.endswith("." + base)
+    return False
+
+
+def add_list_entry(path: Path, pattern: str) -> bool:
+    """Append PATTERN to an allow/mute list file if absent; return True if added."""
+    host = normalize_host_pattern(pattern)
+    existing = path.read_text(encoding="utf-8") if path.exists() else ""
+    if host in allowlist_hosts(existing):
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    prefix = existing if (not existing or existing.endswith("\n")) else existing + "\n"
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(f"{prefix}{host}\n", encoding="utf-8")
+    os.replace(tmp, path)
+    return True
+
+
+def remove_list_entry(path: Path, pattern: str) -> bool:
+    """Remove exact PATTERN entries from an allow/mute list file; return True if removed."""
+    host = normalize_host_pattern(pattern)
+    if not path.exists():
+        return False
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    kept = [
+        line for line in lines
+        if line.split("#", 1)[0].strip().lower() != host
+    ]
+    if len(kept) == len(lines):
+        return False
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text("".join(kept), encoding="utf-8")
+    os.replace(tmp, path)
+    return True
+
+
+def allow_sources(host: str, project_name: str, settings: Settings | None = None) -> list[str]:
+    """Describe every allowlist source currently permitting HOST for PROJECT_NAME."""
+    host = normalize_host_pattern(host)
+    settings = settings or Settings.load()
+    sources: list[str] = []
+
+    def check_file(path: Path, label: str) -> None:
+        if not path.exists():
+            return
+        matched = sorted(p for p in allowlist_hosts(path.read_text(encoding="utf-8"))
+                         if host_matches(host, p))
+        if matched:
+            sources.append(f"{label} ({', '.join(matched)})")
+
+    check_file(CONFIG_DIR / "egress-allow.list", f"global allowlist {CONFIG_DIR / 'egress-allow.list'}")
+    try:
+        proj = Project.load(project_name)
+        tmpl, resolved = resolve_project_modules(proj, settings)
+        for mod in resolved.modules:
+            matched = sorted(p for p in allowlist_hosts("\n".join(mod.allow))
+                             if host_matches(host, p))
+            if matched:
+                sources.append(f"module {mod.name!r} ({', '.join(matched)})")
+        for f in tmpl.session_allow_files:
+            check_file(f, f"template {tmpl.name!r} ({f})")
+    except ConfigError:
+        pass
+    proj_file = PROJECTS_DIR / f"{project_name}.allow.list"
+    check_file(proj_file, f"project allowlist {proj_file}")
+    return sources
 
 
 def mute_patterns(name: str) -> set[str]:

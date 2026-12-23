@@ -28,6 +28,7 @@ def env_fixture(tmp_path):
     """Isolated XDG/share tree and bash completion runner."""
     cfg = tmp_path / "config"
     data = tmp_path / "data"
+    state = tmp_path / "state"
     share = tmp_path / "share"
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -37,6 +38,18 @@ def env_fixture(tmp_path):
     projects_dir.mkdir(parents=True)
     for name in ("alpha", "beta"):
         (projects_dir / f"{name}.toml").write_text('paths = ["/tmp"]\n')
+
+    # Allowlists and egress logs for `ownenv host` completion
+    (cfg / "ownenv/egress-allow.list").write_text("# comment\nglobal.example.com  # ok\n")
+    (projects_dir / "alpha.allow.list").write_text("api.example.com\n*.cdn.example.com\n")
+    log_dir = state / "ownenv/log"
+    log_dir.mkdir(parents=True)
+    (log_dir / "alpha.log").write_text(
+        "2026-12-23T10:00:00 ALLOW api.example.com /ok\n"
+        "2026-12-23T10:00:01 DENY blocked.example.org /x\n"
+        "2026-12-23T10:00:02 DENY - internal\n"
+        "2026-12-23T10:00:03 DENY other.example.net /y\n"
+    )
 
     # Templates (overlap between user and share to test deduplication)
     for base, names in ((cfg / "ownenv/templates", ("custom", "ubuntu")),
@@ -73,6 +86,7 @@ def env_fixture(tmp_path):
             "HOME": str(tmp_path),
             "XDG_CONFIG_HOME": str(cfg),
             "XDG_DATA_HOME": str(data),
+            "XDG_STATE_HOME": str(state),
             "OWNENV_SHARE": str(share),
         }
         proc = subprocess.run(
@@ -108,7 +122,8 @@ def test_extract_spec_covers_all_public_commands_and_excludes_internal_verbs():
     for verb in cli.INTERNAL_VERBS:
         assert verb not in specs
     assert {"init", "build", "up", "shell", "down", "reload", "rm", "reset",
-            "status", "list", "modules", "cache", "clean", "setup"} <= set(specs)
+            "status", "list", "modules", "cache", "clean", "setup", "edit", "host"} <= set(specs)
+    assert [c.name for c in specs["host"].subcommands] == ["host allow", "host deny", "host mute"]
     assert specs["up"].takes_command and specs["shell"].takes_command
     assert not specs["down"].takes_command
 
@@ -210,3 +225,27 @@ def test_double_dash_stops_completion_for_guest_commands(env_fixture):
     assert complete(["ownenv", "up", "alpha", "--", ""]) == []
     assert complete(["ownenv", "up", "--", "-"]) == []
     assert complete(["ownenv", "shell", "alpha", "--", "a"]) == []
+
+
+def test_edit_and_host_nested_completions(env_fixture):
+    complete = env_fixture["complete"]
+    assert set(complete(["ownenv", "edit", ""])) == {"alpha", "beta"}
+    assert sorted(complete(["ownenv", "host", ""])) == ["allow", "deny", "mute"]
+    assert complete(["ownenv", "host", "al"]) == ["allow"]
+    assert set(complete(["ownenv", "host", "allow", "-"])) == {"--global", "-g"}
+    assert sorted(complete(["ownenv", "host", "allow", ""])) == [
+        "blocked.example.org", "other.example.net",
+    ]
+    assert sorted(complete(["ownenv", "host", "mute", ""])) == [
+        "blocked.example.org", "other.example.net",
+    ]
+    assert sorted(complete(["ownenv", "host", "deny", ""])) == [
+        "*.cdn.example.com", "api.example.com", "global.example.com",
+    ]
+    # Second positional completes projects unless --global / -g was passed.
+    assert set(complete(["ownenv", "host", "allow", "blocked.example.org", ""])) == {"alpha", "beta"}
+    assert sorted(complete(["ownenv", "host", "allow", "--global", ""])) == [
+        "blocked.example.org", "other.example.net",
+    ]
+    assert complete(["ownenv", "host", "allow", "--global", "blocked.example.org", ""]) == []
+    assert complete(["ownenv", "host", "deny", "-g", "api.example.com", ""]) == []
