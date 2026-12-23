@@ -26,6 +26,8 @@ allow = [
     "www.googleapis.com",
     "daily-cloudcode-pa.googleapis.com",
     "aicode.googleapis.com",
+    # Remote Control WebChannel relay and signaling (not listed in the online allowlist docs)
+    "jetski-webchannel.googleapis.com",
     "antigravity-hub-auto-updater-974169037036.us-central1.run.app",
     "antigravity-cli-auto-updater-974169037036.us-central1.run.app",
 ]
