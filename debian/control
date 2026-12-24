@@ -23,6 +23,7 @@ Depends:
  python3 (>= 3.11),
  ${shlibs:Depends},
  ${misc:Depends},
+ curl,
  dosfstools,
  mtools,
  qemu-utils,
