@@ -22,9 +22,10 @@ user is logged in -- setup-host.sh enables lingering for it.
 
 ## Running
 
-    uv run --no-project --with pytest pytest             # unit tests, no VMs
-    uv run --no-project --with pytest pytest test/live   # live VM, sandbox rules, balloon & nft suite
-    sh test/egress-addon.sh                              # the egress addon against a real mitmdump
+    just test           # unit tests, no VMs (`uv run --no-project --with pytest pytest`)
+    just test-live      # live VM, sandbox rules, balloon & nft suite (`pytest test/live -v`)
+    just test-egress    # the egress addon against a real mitmdump (`sh test/egress-addon.sh`)
+    just test-all       # static checks + all of the above
 
 `egress-addon.sh`'s passthrough cases need a session left running
 (`ownenv up exposetest --keep -- true`) and the reverse proxy up
