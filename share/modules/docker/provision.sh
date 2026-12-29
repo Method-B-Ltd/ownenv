@@ -8,4 +8,6 @@ Environment="HTTP_PROXY=$PROXY"
 Environment="HTTPS_PROXY=$PROXY"
 Environment="NO_PROXY=localhost,127.0.0.1"
 EOF
+getent group docker >/dev/null || groupadd --system docker
 usermod -aG docker user
+systemctl enable docker.service 2>/dev/null || true

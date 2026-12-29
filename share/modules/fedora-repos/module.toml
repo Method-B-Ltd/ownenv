@@ -1,0 +1,7 @@
+description = "Fedora package archives (for Fedora guests or Fedora-based containers)"
+allow = [
+    "dl.fedoraproject.org",
+]
+cacheable_hosts = [
+    "dl.fedoraproject.org",
+]

@@ -2,4 +2,5 @@ description = "C/C++ compiler toolchain, pkg-config, and OpenSSL headers"
 
 [packages]
 apt = ["build-essential", "pkg-config", "libssl-dev"]
+dnf = ["gcc", "gcc-c++", "make", "pkgconf-pkg-config", "openssl-devel"]
 nix = ["gcc", "gnumake", "pkg-config", "openssl"]

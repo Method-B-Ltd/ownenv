@@ -268,6 +268,9 @@ def test_bootstrap_seed_avoids_wait_online_stall(tmp_path, monkeypatch):
     assert "/run/cloud-init/.skip-network" in user_data
     assert "systemctl mask --now --no-block systemd-networkd-wait-online.service" in user_data
     assert "systemctl mask --runtime --now --no-block systemd-networkd-wait-online.service" in user_data
+    assert "systemctl mask --now --no-block NetworkManager-wait-online.service" in user_data
+    assert "systemctl mask --runtime --now --no-block NetworkManager-wait-online.service" in user_data
+    assert f"chcon -t bin_t {image.GUEST_BIN}" in user_data
 
 
 def test_nested_about_and_pending_changes(roots):
@@ -285,8 +288,10 @@ def test_nested_about_and_pending_changes(roots):
     assert any("nested = True" in p for p in session.pending_changes(nested_proj))
     assert not any("nested" in p for p in session.pending_changes(plain))
 
-    # Both templates add `user` to the `kvm` group for nested virtualisation.
+    # Shipped templates add `user` to the `kvm` group for nested virtualisation.
     assert "usermod -aG kvm user" in (config.SHARE / "templates/ubuntu/provision.sh").read_text()
+    assert "usermod -aG kvm user" in (config.SHARE / "templates/debian/provision.sh").read_text()
+    assert "usermod -aG kvm user" in (config.SHARE / "templates/fedora/provision.sh").read_text()
     assert '"kvm"' in (config.SHARE / "templates/nixos/files/etc/nixos/ownenv.nix").read_text()
 
 

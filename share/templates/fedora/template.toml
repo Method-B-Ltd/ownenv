@@ -1,0 +1,6 @@
+source_image = "Fedora 45"
+os_family = "fedora"
+pkg_manager = "dnf"
+requires = ["fedora-repos"]
+ca_path = "/etc/pki/ca-trust/source/anchors/ownenv-egress.crt"
+build_disk = "10GiB"

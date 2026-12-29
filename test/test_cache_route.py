@@ -83,7 +83,10 @@ def test_default_list_and_shipped_module_hosts(cache_route, monkeypatch, tmp_pat
     helper.write_cacheable_hosts()
 
     hosts = cache_route.load_hosts(out)
-    assert {"registry.npmjs.org", "registry.yarnpkg.com", ".archive.ubuntu.com", ".deb.debian.org"} <= set(hosts)
+    assert {
+        "registry.npmjs.org", "registry.yarnpkg.com",
+        ".archive.ubuntu.com", ".deb.debian.org", "dl.fedoraproject.org",
+    } <= set(hosts)
     assert all(h and " " not in h and "*" not in h for h in hosts)
 
 

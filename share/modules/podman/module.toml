@@ -3,4 +3,5 @@ requires = ["container-registries"]
 
 [packages]
 apt = ["podman", "uidmap", "passt", "catatonit", "aardvark-dns", "podman-compose"]
+dnf = ["podman", "passt", "catatonit", "aardvark-dns", "netavark", "podman-compose"]
 nix = ["podman-compose"]

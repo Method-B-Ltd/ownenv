@@ -33,7 +33,7 @@ def _serve_dir(directory: Path):
     return srv, f"http://127.0.0.1:{srv.server_address[1]}"
 
 
-@pytest.mark.parametrize("name", ("ubuntu", "debian", "nixos"))
+@pytest.mark.parametrize("name", ("ubuntu", "debian", "fedora", "nixos"))
 def test_shipped_templates_have_valid_executable_fetch_scripts(name):
     tmpl = config.Template.load(name)
     assert tmpl.fetch is not None and tmpl.fetch.is_file()
@@ -42,12 +42,19 @@ def test_shipped_templates_have_valid_executable_fetch_scripts(name):
     assert res.returncode == 0, res.stderr
 
 
-def test_debian_template_metadata_and_nixos_containerfile():
+def test_debian_fedora_template_metadata_and_nixos_containerfile():
     deb = config.Template.load("debian")
     assert deb.os_family == "debian"
     assert deb.pkg_manager == "apt"
     assert deb.requires == ["debian-repos"]
     assert deb.about is not None and deb.about.is_file()
+
+    fed = config.Template.load("fedora")
+    assert fed.os_family == "fedora"
+    assert fed.pkg_manager == "dnf"
+    assert fed.requires == ["fedora-repos"]
+    assert fed.ca_path == "/etc/pki/ca-trust/source/anchors/ownenv-egress.crt"
+    assert fed.about is not None and fed.about.is_file()
 
     nix = config.Template.load("nixos")
     assert nix.dir is not None and (nix.dir / "Containerfile").is_file()
@@ -82,6 +89,46 @@ def test_http_fetch_scripts_download_and_verify_checksums(
         # Corrupted checksum: fails and leaves no destination or temp file.
         dest.unlink()
         (web / sum_file).write_text(f"{'0' * len(digest)} {star}{img_name}\n")
+        r = subprocess.run(["bash", str(tmpl.fetch), str(dest)], env=env, capture_output=True, text=True)
+        assert r.returncode != 0
+        assert "mismatch" in r.stderr.lower()
+        assert not dest.exists()
+        assert list(dest.parent.iterdir()) == []
+    finally:
+        srv.shutdown()
+
+
+def test_fedora_fetch_script_downloads_and_verifies_bsd_checksum(tmp_path):
+    web = tmp_path / "web"
+    web.mkdir()
+    img_name = "Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2"
+    sum_file = "Fedora-Cloud-45-1.4-x86_64-CHECKSUM"
+    payload = b"fake-fedora-qcow2-payload"
+    (web / img_name).write_bytes(payload)
+    digest = hashlib.sha256(payload).hexdigest()
+    (web / sum_file).write_text(
+        "-----BEGIN PGP SIGNED MESSAGE-----\n"
+        "Hash: SHA256\n\n"
+        f"# {img_name}: {len(payload)} bytes\n"
+        f"SHA256 ({img_name}) = {digest}\n"
+        "-----BEGIN PGP SIGNATURE-----\n"
+        "fake\n"
+        "-----END PGP SIGNATURE-----\n"
+    )
+
+    srv, base_url = _serve_dir(web)
+    try:
+        tmpl = config.Template.load("fedora")
+        dest = tmp_path / "out" / "base.qcow2"
+        env = {**os.environ, "OWNENV_FEDORA_IMAGE_URL": base_url}
+
+        r = subprocess.run(["bash", str(tmpl.fetch), str(dest)], env=env, capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        assert dest.read_bytes() == payload
+        assert list(dest.parent.iterdir()) == [dest]
+
+        dest.unlink()
+        (web / sum_file).write_text(f"SHA256 ({img_name}) = {'0' * 64}\n")
         r = subprocess.run(["bash", str(tmpl.fetch), str(dest)], env=env, capture_output=True, text=True)
         assert r.returncode != 0
         assert "mismatch" in r.stderr.lower()

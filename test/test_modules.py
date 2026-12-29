@@ -27,7 +27,7 @@ def _write_module(name: str, toml: str, files: dict[str, str] | None = None) -> 
 def test_all_shipped_modules_load_and_resolve():
     avail = modules.Module.available()
     expected = {
-        "ubuntu-repos", "debian-repos", "dev-tools", "build-tools",
+        "ubuntu-repos", "debian-repos", "fedora-repos", "dev-tools", "build-tools",
         "python", "node", "rust",
         "container-registries", "docker", "podman",
         "claude", "pi", "antigravity",
@@ -46,6 +46,17 @@ def test_shipped_templates():
     assert ub.name == "ubuntu"
     assert ub.os_family == "debian" and ub.pkg_manager == "apt"
     assert ub.requires == ["ubuntu-repos"]
+
+    deb = Template.load("debian")
+    assert deb.name == "debian"
+    assert deb.os_family == "debian" and deb.pkg_manager == "apt"
+    assert deb.requires == ["debian-repos"]
+
+    fed = Template.load("fedora")
+    assert fed.name == "fedora"
+    assert fed.os_family == "fedora" and fed.pkg_manager == "dnf"
+    assert fed.requires == ["fedora-repos"]
+    assert fed.ca_path == "/etc/pki/ca-trust/source/anchors/ownenv-egress.crt"
 
     nix = Template.load("nixos")
     assert nix.os_family == "nixos" and nix.pkg_manager == "nix"
@@ -279,13 +290,24 @@ def test_podman_and_debian_repos_module_definitions():
     assert "*.deb.debian.org" in deb.allow
     assert ".deb.debian.org" in deb.cacheable_hosts
 
+    fed = modules.Module.load("fedora-repos")
+    assert "dl.fedoraproject.org" in fed.allow
+    assert "dl.fedoraproject.org" in fed.cacheable_hosts
 
-def test_all_shipped_modules_compatible_with_ubuntu_and_nixos():
+
+def test_all_shipped_modules_compatible_with_all_shipped_templates():
     avail = modules.Module.available()
     all_resolved = modules.resolve(list(avail))
-    for tmpl_name in ("ubuntu", "nixos"):
+    for tmpl_name in ("ubuntu", "debian", "fedora", "nixos"):
         tmpl = Template.load(tmpl_name)
         assert all_resolved.compatibility_problems(tmpl.os_family, tmpl.pkg_manager) == [], tmpl_name
+
+    # Build-time modules on Fedora are recognized via packages.dnf or provision.sh.
+    fed_build = set(all_resolved.build_modules("fedora", "dnf"))
+    assert {
+        "antigravity", "build-tools", "claude", "dev-tools",
+        "docker", "node", "pi", "podman", "python", "rust",
+    } <= fed_build
 
     # Build-time modules on NixOS are recognized via packages.nix, module.nix, or provision.nixos.sh.
     nix_build = set(all_resolved.build_modules("nixos", "nix"))
@@ -301,6 +323,9 @@ def test_all_shipped_modules_compatible_with_ubuntu_and_nixos():
         "provision.nixos.sh",
     ]
     assert [p.name for p in modules.Module.load("antigravity").provision_scripts("debian")] == [
+        "provision.sh",
+    ]
+    assert [p.name for p in modules.Module.load("antigravity").provision_scripts("fedora")] == [
         "provision.sh",
     ]
 

@@ -115,9 +115,19 @@ def push_runtime_files(name: str) -> None:
         (local_dirs, (SHARE / "guest" / "ownenv-local-dirs.sh").read_bytes()),
     ]
     current = _guest_sha256(name, [p for p, _ in items])
+    pushed: list[str] = []
     for dest, data in items:
         if current.get(dest) != hashlib.sha256(data).hexdigest():
             vm.push(name, data, dest, mode="0755")
+            pushed.append(dest)
+    if pushed:
+        quoted = " ".join(shlex.quote(p) for p in pushed)
+        vm.exec(
+            name, "/bin/sh", "-c",
+            f"export PATH={GUEST_PATH}; "
+            f"[ -d /sys/fs/selinux ] && chcon -t bin_t {quoted} 2>/dev/null || true",
+            check=False,
+        )
 
 
 def push_units(name: str, template: Template) -> None:
@@ -215,13 +225,19 @@ def build(
 
 
 def grow_root_filesystem(name: str) -> None:
-    """Expand the root partition and ext4 filesystem to fill the resized overlay."""
+    """Expand the root partition and filesystem to fill the resized overlay."""
     backend().exec(name, "/bin/sh", "-c", f"""
         export PATH={GUEST_PATH}
         src=$(findmnt -no SOURCE /)
-        disk=/dev/$(lsblk -no PKNAME "$src" | head -1)
-        growpart "$disk" "${{src##*[!0-9]}}" || true
-        resize2fs "$src" || true
+        dev=${{src%%\\[*}}
+        fstype=$(findmnt -no FSTYPE /)
+        disk=/dev/$(lsblk -no PKNAME "$dev" | head -1)
+        growpart "$disk" "${{dev##*[!0-9]}}" || true
+        case "$fstype" in
+            btrfs) btrfs filesystem resize max / || true ;;
+            xfs)   xfs_growfs / || true ;;
+            *)     resize2fs "$dev" || true ;;
+        esac
         df -h /
     """, check=False)
 
@@ -286,19 +302,28 @@ def _bootstrap_seed_files(tmpl: Template) -> tuple[str, str, str]:
         (SHARE / "guest" / "ownenv-ch-agent.service").read_bytes()
     ).decode()
     unit_path = f"{tmpl.unit_dir}/ownenv-ch-agent.service"
+    # Label ownenv-guest as bin_t on SELinux-enforcing guests (e.g. Fedora) so
+    # systemd (init_t) can execute it under /usr/local/lib/ownenv/.
+    selinux_relabel = (
+        f"[ -d /sys/fs/selinux ] && "
+        f"{{ chcon -t bin_t {GUEST_BIN} 2>/dev/null || true; "
+        f"restorecon {unit_path} 2>/dev/null || true; }} || true"
+    )
     # --no-block on declarative images (NixOS) avoids deadlocking cloud-final
     # against multi-user.target, which ownenv-ch-agent is ordered after.
     start_lines = (
+        f'  - [ sh, -c, "{selinux_relabel}" ]\n'
         "  - [ systemctl, daemon-reload ]\n"
         "  - [ systemctl, start, --no-block, ownenv-ch-agent.service ]\n"
         if tmpl.declarative_units else
+        f'  - [ sh, -c, "{selinux_relabel}" ]\n'
         "  - [ systemctl, daemon-reload ]\n"
         "  - [ systemctl, enable, --now, ownenv-ch-agent.service ]\n"
     )
     # Disable cloud-init's growpart/resize_rootfs so it does not race our
     # grow_root_filesystem() and trigger ext4 errors=remount-ro.
     # Run NoCloud in local mode (`dsmode: local`) so bootcmd executes during
-    # cloud-init-local (Before=network-pre.target, before networkd/wait-online
+    # cloud-init-local (Before=network-pre.target, before networkd/NM wait-online
     # start): touching .skip-network prevents cloud-init-network from waiting
     # 120s for a non-existent NIC, and masking --now --no-block cancels the
     # queued wait-online job for network-online.target (with --runtime fallback
@@ -307,6 +332,9 @@ def _bootstrap_seed_files(tmpl: Template) -> tuple[str, str, str]:
         "touch /run/cloud-init/.skip-network 2>/dev/null || true; "
         "systemctl mask --now --no-block systemd-networkd-wait-online.service 2>/dev/null "
         "|| systemctl mask --runtime --now --no-block systemd-networkd-wait-online.service "
+        "2>/dev/null || true; "
+        "systemctl mask --now --no-block NetworkManager-wait-online.service 2>/dev/null "
+        "|| systemctl mask --runtime --now --no-block NetworkManager-wait-online.service "
         "2>/dev/null || true"
     )
     user_data = (
@@ -487,6 +515,8 @@ def _build(
         _push_runtime(BUILD_INSTANCE, tmpl)
         if tmpl.ca_path.startswith("/usr/local/share/ca-certificates"):
             vm.exec(BUILD_INSTANCE, "update-ca-certificates")
+        elif tmpl.ca_path.startswith("/etc/pki/ca-trust/source/anchors"):
+            vm.exec(BUILD_INSTANCE, "update-ca-trust")
         _start_guest_egress(BUILD_INSTANCE, port, tmpl.ca_path)
         print("  guest egress forwarder active")
 
