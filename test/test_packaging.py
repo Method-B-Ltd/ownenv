@@ -1,6 +1,7 @@
 """Debian packaging checks: sysusers, polkit, logrotate, AppArmor, triggers, and units."""
 
 import os
+import re
 import shutil
 import subprocess
 import textwrap
@@ -61,14 +62,13 @@ def test_postrotate_signals_squid_and_does_not_hide_a_failure(tmp_path, active, 
 
 # -- AppArmor: on by default, never in the way of installing or starting ------
 
-def _cache_function(name: str) -> str:
-    text = (DEBIAN / "ownenv-cache.postinst").read_text()
+def _script_function(debian_dir: Path, script: str, name: str) -> str:
+    text = (debian_dir / script).read_text()
     start = text.index(f"{name}() {{")
     return text[start:text.index("\n}\n", start) + 3]
 
 
-@pytest.fixture
-def aa(tmp_path):
+def _aa_harness(tmp_path: Path, debian_dir: Path, postinst: str, link_name: str):
     """A root for ownenv_apparmor: apparmor.d, the kernel switch, and a stand-in parser."""
     root = tmp_path / "root"
     (root / "etc/apparmor.d").mkdir(parents=True)
@@ -90,14 +90,22 @@ def aa(tmp_path):
         path = f"{bin_}:/usr/bin:/bin" if path_has_parser else "/usr/bin:/bin"
         if not path_has_parser:
             (bin_ / "apparmor_parser").unlink(missing_ok=True)
-        script = (_cache_function("ownenv_live_kernel") + _cache_function("ownenv_apparmor")
-                  + f'ownenv_apparmor "{root}"\n')
+        script = (
+            _script_function(debian_dir, postinst, "ownenv_live_kernel")
+            + _script_function(debian_dir, postinst, "ownenv_apparmor")
+            + f'ownenv_apparmor "{root}"\n'
+        )
         return subprocess.run(["sh", "-ec", script], env={"PATH": path},
                               capture_output=True, text=True)
 
-    link = root / "etc/apparmor.d/ownenv-cache"
+    link = root / "etc/apparmor.d" / link_name
     loads = lambda: calls.read_text().splitlines() if calls.exists() else []  # noqa: E731
     return types.SimpleNamespace(root=root, parser=parser, run=run, link=link, loads=loads)
+
+
+@pytest.fixture
+def aa(tmp_path):
+    return _aa_harness(tmp_path, DEBIAN, "ownenv-cache.postinst", "ownenv-cache")
 
 
 PROFILE = "/usr/share/ownenv/cache/apparmor-ownenv-cache"
@@ -302,7 +310,7 @@ def test_ownenv_package_declares_image_and_seed_runtime_dependencies():
     assert len(stanzas) == 1
     stanza = stanzas[0]
     depends = stanza[stanza.index("Depends:"):stanza.index("Description:")]
-    for dep in ("dosfstools", "mtools", "qemu-utils"):
+    for dep in ("dosfstools", "mtools", "openssl", "qemu-utils"):
         assert f"\n {dep}," in depends, f"Package: ownenv missing Depends entry for {dep}"
 
 
@@ -348,3 +356,104 @@ def test_dev_version_stamps_unreleased_and_post_tag_commits(tmp_path):
     assert v_post.startswith("0.1.0+git")
     for lo, hi in ((v_pre, v_rel), (v_rel, v_post), (v_post, "0.1.1~git0")):
         assert subprocess.run(["dpkg", "--compare-versions", lo, "lt", hi]).returncode == 0
+
+
+# -- ownenv-mitmproxy AppArmor profile & maintainer scripts ------------------
+
+MITM_DEBIAN = DEBIAN.parent / "mitmproxy/debian"
+MITM_PROFILE = "/usr/share/ownenv-mitmproxy/apparmor-ownenv-mitmdump"
+
+
+@pytest.fixture
+def mitm_aa(tmp_path):
+    return _aa_harness(tmp_path, MITM_DEBIAN, "ownenv-mitmproxy.postinst", "ownenv-mitmdump")
+
+
+def test_mitm_postinst_links_loads_and_handles_opt_outs(mitm_aa):
+    mitm_aa.parser()
+    r = mitm_aa.run()
+    assert r.returncode == 0 and r.stdout == r.stderr == ""
+    assert os.readlink(mitm_aa.link) == MITM_PROFILE
+    assert mitm_aa.loads() == [f"-r -W {mitm_aa.link}"]
+
+    # Container / chroot (no booted systemd): linked but never loaded into host kernel.
+    shutil.rmtree(mitm_aa.root / "run/systemd/system")
+    r = mitm_aa.run()
+    assert "linked but not loaded" in r.stdout and len(mitm_aa.loads()) == 1
+    (mitm_aa.root / "run/systemd/system").mkdir()
+    (mitm_aa.root / "run/systemd/container").write_text("lxc\n")
+    r = mitm_aa.run()
+    assert "linked but not loaded" in r.stdout and len(mitm_aa.loads()) == 1
+    (mitm_aa.root / "run/systemd/container").unlink()
+
+    # Admin disable link is respected.
+    (mitm_aa.root / "etc/apparmor.d/disable").mkdir()
+    (mitm_aa.root / "etc/apparmor.d/disable/ownenv-mitmdump").symlink_to(
+        "/etc/apparmor.d/ownenv-mitmdump"
+    )
+    r = mitm_aa.run()
+    assert "disabled by an admin" in r.stdout and len(mitm_aa.loads()) == 1
+    (mitm_aa.root / "etc/apparmor.d/disable/ownenv-mitmdump").unlink()
+
+    # Kernel AppArmor disabled -> one-line notice, no load.
+    (mitm_aa.root / "sys/module/apparmor/parameters/enabled").write_text("N\n")
+    r = mitm_aa.run()
+    assert r.returncode == 0 and "not enabled in this kernel" in r.stdout
+    (mitm_aa.root / "sys/module/apparmor/parameters/enabled").write_text("Y\n")
+
+    # Parser failure warns on stderr but does not fail package install.
+    mitm_aa.parser(rc=1)
+    r = mitm_aa.run()
+    assert r.returncode == 0 and "bad rule" in r.stderr and "did not load" in r.stderr
+
+    # Admin's own non-symlink profile file is preserved.
+    mitm_aa.parser(rc=0)
+    mitm_aa.link.unlink()
+    mitm_aa.link.write_text("profile ownenv-mitmdump { }\n")
+    assert mitm_aa.run().returncode == 0
+    assert not mitm_aa.link.is_symlink() and mitm_aa.link.read_text() == "profile ownenv-mitmdump { }\n"
+
+    # Missing apparmor package -> one-line notice, no link created.
+    shutil.rmtree(mitm_aa.root / "etc/apparmor.d")
+    r = mitm_aa.run(path_has_parser=False)
+    assert r.returncode == 0 and "apt install apparmor" in r.stdout and not mitm_aa.link.exists()
+
+
+def test_mitm_postrm_and_packaging_wiring():
+    postinst = (MITM_DEBIAN / "ownenv-mitmproxy.postinst").read_text()
+    assert postinst.count("#DEBHELPER#") == 1
+    assert postinst.index("ownenv_apparmor\n") < postinst.index("\n#DEBHELPER#\n")
+
+    postrm = (MITM_DEBIAN / "ownenv-mitmproxy.postrm").read_text()
+    remove = postrm[postrm.index('"$1" = remove'):postrm.index('"$1" = purge')]
+    assert "apparmor_parser -R" in remove and "rm -f /etc/apparmor.d/ownenv-mitmdump" in remove
+    assert "&& ownenv_live_kernel;" in remove
+    purge = postrm[postrm.index('"$1" = purge'):]
+    assert "rm -f /etc/apparmor.d/disable/ownenv-mitmdump" in purge
+
+    rules = (MITM_DEBIAN / "rules").read_text()
+    assert "apparmor-ownenv-mitmdump" in rules and MITM_PROFILE.lstrip("/") in rules
+    control = (MITM_DEBIAN / "control").read_text()
+    assert "Recommends:\n apparmor," in control
+    launcher = (MITM_DEBIAN / "mitmdump.in").read_text()
+    assert launcher.splitlines()[0] == "#!/usr/bin/python3 -IB"
+
+    profile = (MITM_DEBIAN / "apparmor-ownenv-mitmdump").read_text()
+    assert "profile ownenv-mitmdump /usr/lib/ownenv-mitmproxy/bin/mitmdump" in profile
+    assert "network unix" not in profile
+    for line in profile.splitlines():
+        stripped = line.split("#", 1)[0].strip()
+        assert not re.search(r"\b[rmwkal]*[iIpPuUcC]+[xX]\b", stripped), (
+            f"mitmdump profile must not grant exec: {line!r}"
+        )
+        if "/.local/share/ownenv/ca/" in stripped:
+            assert not (set("wak") & set(stripped.rsplit(None, 1)[-1])), (
+                f"mitmdump profile must not grant write access to ca/: {line!r}"
+            )
+    parser = shutil.which("apparmor_parser", path=os.environ.get("PATH", "") + ":/usr/sbin:/sbin")
+    if parser:
+        r = subprocess.run(
+            [parser, "-Q", "-K", str(MITM_DEBIAN / "apparmor-ownenv-mitmdump")],
+            capture_output=True, text=True,
+        )
+        assert r.returncode == 0, r.stderr

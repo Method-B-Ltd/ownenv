@@ -19,11 +19,19 @@ mitmdump=${1:-$(command -v mitmdump || echo /usr/lib/ownenv/mitmdump)}
 addon=$(cd "$(dirname "$0")/.." && pwd)/share/mitm/allowlist.py
 cache_addon=$(cd "$(dirname "$0")/.." && pwd)/share/mitm/cache_route.py
 work=$(mktemp -d)
+# Copy the packaged launcher into $work so the path-attached AppArmor profile
+# does not block temp files under $work or checkout addons on enforcing hosts.
+if [ "$(readlink -f "$mitmdump")" = /usr/lib/ownenv-mitmproxy/bin/mitmdump ]; then
+    cp "$mitmdump" "$work/mitmdump"
+    chmod 0755 "$work/mitmdump"
+    mitmdump=$work/mitmdump
+fi
 cleanup() {
     kill ${proxy:-} ${evil:-} ${squid:-} ${proxy2:-} 2>/dev/null || true
     if [ -n "${target_ip:-}" ]; then
         sudo -n ip netns pids "$ns" 2>/dev/null | xargs -r sudo -n kill 2>/dev/null || true
-        sudo -n ip netns del "$ns" 2>/dev/null; sudo -n ip link del "v$$h" 2>/dev/null
+        sudo -n ip netns del "$ns" 2>/dev/null || true
+        sudo -n ip link del "v$$h" 2>/dev/null || true
     fi
     rm -rf "$work"
 }
@@ -136,13 +144,13 @@ export OWNENV_CACHE=127.0.0.1:$cport OWNENV_CACHE_HOSTS=$work/cacheable-hosts OW
 OWNENV_ALLOWLIST=$work/allow.list OWNENV_LOG=$work/decisions.log OWNENV_SERVICES='{}' \
 OWNENV_PASSTHROUGH='["exposetest.test.example.com", "unrouted.invalid"]' \
     "$mitmdump" --listen-host 127.0.0.1 --listen-port $port --set confdir="$work/ca" \
-    --set ssl_insecure=true --set rawtcp=false -s "$addon" -s "$cache_addon" -q >"$work/mitm.log" 2>&1 & proxy=$!
+    --set ssl_insecure=true --set rawtcp=false --set http3=false -s "$addon" -s "$cache_addon" -q >"$work/mitm.log" 2>&1 & proxy=$!
 # The same, with the two addons the wrong way round.
 port2=$(python3 -c "import socket; s = socket.socket(); s.bind(('127.0.0.1', 0)); print(s.getsockname()[1])")
 : > "$work/decisions2.log"
 OWNENV_ALLOWLIST=$work/allow.list OWNENV_LOG=$work/decisions2.log OWNENV_SERVICES='{}' \
     "$mitmdump" --listen-host 127.0.0.1 --listen-port $port2 --set confdir="$work/ca" \
-    --set ssl_insecure=true --set rawtcp=false -s "$cache_addon" -s "$addon" -q >"$work/mitm2.log" 2>&1 & proxy2=$!
+    --set ssl_insecure=true --set rawtcp=false --set http3=false -s "$cache_addon" -s "$addon" -q >"$work/mitm2.log" 2>&1 & proxy2=$!
 for p in $port $port2; do
     until python3 -c "import socket; socket.create_connection(('127.0.0.1', $p), 1)" 2>/dev/null; do
         sleep 0.3
@@ -150,7 +158,7 @@ for p in $port $port2; do
 done
 
 H2_ORIGIN=${h2_origin:-} MITMDUMP=$mitmdump ADDON=$addon WORK=$work python3 - "$port" "$work/decisions.log" "$work/allow.list" "${target_ip:-}" "$cport" "$work/squid.log" "$port2" "$work/mitm2.log" "$squid" "$work/squid.py" "$token" <<'PY'
-import os, signal, socket, subprocess, sys, time
+import os, shutil, signal, socket, subprocess, sys, time
 port, log, allow, target_ip = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
 cport, squid_log, port2, mitm2_log = int(sys.argv[5]), sys.argv[6], int(sys.argv[7]), sys.argv[8]
 squid_pid, squid_py, token = int(sys.argv[9]), sys.argv[10], sys.argv[11]
@@ -350,7 +358,7 @@ raw("after a non-UTF-8 allowlist edit: forbidden host", b"CONNECT 127.0.0.9:9999
 raw("after a non-UTF-8 allowlist edit: allowed host", b"CONNECT allowed.example:443 HTTP/1.1\r\nHost: allowed.example:443\r\n\r\n", "allow")
 
 # Another local user, straight to the proxy port: refused at connection.
-other = next((u for u in ("nobody",) if subprocess.run(["sudo", "-n", "-u", u, "true"], capture_output=True).returncode == 0), None)
+other = next((u for u in ("nobody",) if shutil.which("sudo") and subprocess.run(["sudo", "-n", "-u", u, "true"], capture_output=True).returncode == 0), None)
 if other is None:
     print("skip  other-user case: cannot run a command as another user")
 else:
@@ -464,7 +472,7 @@ if target_ip:
         procs.append(subprocess.Popen(
             [mitmdump, "--listen-host", "127.0.0.1", "--listen-port", str(oport),
              "--set", f"confdir={work}/outer-ca", "--set", "ssl_insecure=true",
-             "--set", "rawtcp=false", "-s", addon_path, "-q"],
+             "--set", "rawtcp=false", "--set", "http3=false", "-s", addon_path, "-q"],
             env={**base, "OWNENV_ALLOWLIST": f"{work}/outer-allow.list", "OWNENV_LOG": olog,
                  "OWNENV_SERVICES": "{}"},
             stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT))
@@ -475,7 +483,7 @@ if target_ip:
         procs.append(subprocess.Popen(
             [mitmdump, "--listen-host", "127.0.0.1", "--listen-port", str(iport),
              "--set", f"confdir={work}/inner-ca", "--set", "rawtcp=false",
-             "--set", "connection_strategy=lazy",
+             "--set", "http3=false", "--set", "connection_strategy=lazy",
              "--set", f"ssl_verify_upstream_trusted_ca={work}/outer-ca/mitmproxy-ca-cert.pem",
              "-s", addon_path, "-q"],
             env={**base, "OWNENV_ALLOWLIST": f"{work}/inner-allow.list", "OWNENV_LOG": ilog,
@@ -574,7 +582,7 @@ report("CACHE-ERROR" in open(log).read().splitlines()[-1], "and the session's lo
 # kernel rule that resets such connections is for the real port only; this is
 # the addon's own check.)
 squatter = None
-if subprocess.run(["sudo", "-n", "-u", "nobody", "true"], capture_output=True).returncode == 0:
+if shutil.which("sudo") and subprocess.run(["sudo", "-n", "-u", "nobody", "true"], capture_output=True).returncode == 0:
     squatter = subprocess.Popen(["sudo", "-n", "-u", "nobody", sys.executable, "-c", f"""
 import socket, sys
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

@@ -26,6 +26,7 @@ Depends:
  curl,
  dosfstools,
  mtools,
+ openssl,
  qemu-utils,
  ownenv-cloud-hypervisor (= ${binary:Version}),
  ownenv-virtiofsd (= ${binary:Version}),

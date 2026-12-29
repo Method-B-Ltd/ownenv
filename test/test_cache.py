@@ -130,14 +130,18 @@ class _Started(Exception):
 def _capture_mitmdump(monkeypatch):
     seen = {}
 
-    def popen(argv, env=None, **_):
-        seen["argv"], seen["env"] = argv, env
+    def start_mitm(name, argv, env, **_):
+        seen["name"], seen["argv"], seen["env"] = name, argv, env
         # The per-launch copies exist while mitmdump would run.
         seen["copies"] = [a for a in argv if a.endswith(".py")]
         seen["exist"] = all(__import__("os").path.exists(a) for a in seen["copies"])
         raise _Started
-    monkeypatch.setattr(egress.subprocess, "Popen", popen)
+    monkeypatch.setattr(egress, "_start_mitm", start_mitm)
     monkeypatch.setattr(egress, "_tool", lambda name: name)
+    ca_dir = config.DATA_DIR / "ca"
+    ca_dir.mkdir(parents=True, exist_ok=True)
+    (ca_dir / "mitmproxy-ca.pem").write_text("dummy")
+    (ca_dir / "mitmproxy-dhparam.pem").write_text("dummy")
     return seen
 
 

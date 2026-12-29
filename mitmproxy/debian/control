@@ -40,6 +40,8 @@ Depends:
  ${mitmproxy:Depends},
  ${shlibs:Depends},
  ${misc:Depends},
+Recommends:
+ apparmor,
 Description: mitmproxy for ownenv's egress proxy
  A private copy of mitmproxy, at the version ownenv's egress allowlist was
  tested against; the distribution's mitmproxy is a 2022 release. Only mitmproxy

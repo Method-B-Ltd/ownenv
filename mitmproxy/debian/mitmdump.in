@@ -1,8 +1,10 @@
-#!/usr/bin/python3 -I
+#!/usr/bin/python3 -IB
 """mitmdump, from ownenv-mitmproxy's private copy of mitmproxy.
 
--I keeps the user's environment and site directory out. The bundled packages
-go first on the path; everything else mitmproxy imports is the distribution's.
+-I keeps the user's environment and site directory out; -B stops Python from
+trying to write __pycache__ beside per-launch staged addons. The bundled
+packages go first on the path; everything else mitmproxy imports is the
+distribution's.
 """
 import sys
 

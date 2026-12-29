@@ -28,6 +28,8 @@ override_dh_auto_install:
 	python3 -I -B -c 'import sys; sys.path.insert(0, "$(DEST)$(SITE)"); \
 	    import mitmproxy.tools.main, mitmproxy_rs, mitmproxy.addons'
 	install -D -m 0755 debian/mitmdump.in $(DEST)/usr/lib/ownenv-mitmproxy/bin/mitmdump
+	install -D -m 0644 debian/apparmor-ownenv-mitmdump \
+	    $(DEST)/usr/share/ownenv-mitmproxy/apparmor-ownenv-mitmdump
 	mkdir -p $(DEST)/usr/lib/ownenv
 	ln -s ../ownenv-mitmproxy/bin/mitmdump $(DEST)/usr/lib/ownenv/mitmdump
 	mkdir -p $(DEST)/usr/share/doc/ownenv-mitmproxy

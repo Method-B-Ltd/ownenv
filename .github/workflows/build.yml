@@ -21,7 +21,7 @@ jobs:
         run: |
           apt-get update -q
           DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
-            python3 python3-pytest qemu-utils gcc libc6-dev systemd git dpkg-dev curl
+            python3 python3-pytest qemu-utils gcc libc6-dev systemd git dpkg-dev curl openssl apparmor
       - name: Run unit tests
         run: |
           # Run unprivileged: several unit tests verify non-root UID checks and helper overrides.
@@ -97,6 +97,12 @@ jobs:
     runs-on: ubuntu-latest
     container: ubuntu:26.04
     steps:
+      - name: Install git
+        run: |
+          apt-get update -q
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
+            git ca-certificates
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           name: debs-ownenv
@@ -107,10 +113,15 @@ jobs:
           path: dist
       - name: Smoke-test installing built packages
         run: |
-          apt-get update -q
-          DEBIAN_FRONTEND=noninteractive apt-get install -y -q ./dist/*.deb
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -q apparmor ./dist/*.deb
           ownenv --help >/dev/null
           /usr/lib/ownenv/mitmdump --version
+          apparmor_parser -Q -K /usr/share/ownenv-mitmproxy/apparmor-ownenv-mitmdump
+          apparmor_parser -Q -K /usr/share/ownenv/cache/apparmor-ownenv-cache
+      - name: Run egress addon tests against installed mitmdump
+        run: |
+          test_user=$(id -u ubuntu >/dev/null 2>&1 && echo ubuntu || echo nobody)
+          runuser -u "$test_user" -- env HOME=/tmp sh test/egress-addon.sh /usr/lib/ownenv/mitmdump
       - name: Generate checksums
         run: |
           (cd dist && sha256sum -- *.deb > SHA256SUMS)

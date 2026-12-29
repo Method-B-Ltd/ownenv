@@ -33,7 +33,7 @@ from .config import (
     resolve_project_modules,
     runtime_dir,
 )
-from .egress import egress, project_allow_files, route_note
+from .egress import egress, project_allow_files, route_note, stop_mitm
 from .vmm import RUNNING, VmSpec, WorkspaceMount, backend
 from .vmm.ch import ch_memory
 
@@ -472,10 +472,11 @@ def _release_hostnames(name: str) -> None:
 
 
 def teardown(name: str) -> int:
-    """Stop the VM and release hostname claims (ExecStopPost)."""
+    """Stop the VM, egress proxy unit, and release hostname claims (ExecStopPost)."""
     vm = backend()
     try:
         vm.stop(name, grace=SHUTDOWN_GRACE_S)
     finally:
+        stop_mitm(name)
         _release_hostnames(name)
     return 0

@@ -491,6 +491,7 @@ def cmd_down(args: argparse.Namespace) -> int:
 def cmd_rm(args: argparse.Namespace) -> int:
     vm = backend()
     if args.project == image.BUILD_INSTANCE:
+        egress.stop_mitm("build")
         if vm.exists(image.BUILD_INSTANCE):
             vm.destroy(image.BUILD_INSTANCE)
             print(f"deleted the build VM {image.BUILD_INSTANCE}")
@@ -500,6 +501,7 @@ def cmd_rm(args: argparse.Namespace) -> int:
         return 0
     project = _resolve(args.project)
     systemd.systemctl("stop", systemd.session_unit(project.name), check=False)
+    egress.stop_mitm(project.name)
     if vm.exists(project.name):
         vm.destroy(project.name)
         print(f"deleted VM {project.name} (project config kept)")
@@ -527,7 +529,9 @@ def cmd_clean(_: argparse.Namespace) -> int:
     cleaned = 0
     vm = backend()
     for project in Project.all():
-        if not systemd.session_active(project.name) and vm.state(project.name) == "RUNNING":
+        if systemd.session_active(project.name):
+            continue
+        if vm.state(project.name) == "RUNNING":
             print(f"  stopping orphaned VM {project.name}")
             vm.stop(project.name)
             cleaned += 1
@@ -537,6 +541,13 @@ def cmd_clean(_: argparse.Namespace) -> int:
             f"(remove it with: ownenv rm {image.BUILD_INSTANCE})"
         )
         vm.stop(image.BUILD_INSTANCE)
+        cleaned += 1
+    for name in egress.mitm_units():
+        if name != "build" and systemd.session_active(name):
+            continue
+        kind = "build egress proxy" if name == "build" else "egress proxy"
+        print(f"  stopping orphaned {kind} {egress.mitm_unit(name)}")
+        egress.stop_mitm(name)
         cleaned += 1
     print(f"cleaned {cleaned} orphan(s)" if cleaned else "nothing to clean")
     return 0

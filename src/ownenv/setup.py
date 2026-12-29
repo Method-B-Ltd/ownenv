@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
-import time
+import tempfile
 from pathlib import Path
 
 from . import access, cache, completion, systemd
@@ -74,6 +75,97 @@ LogRateLimitIntervalSec=0
 """
 
 
+# RFC 7919 ffdhe2048 DH parameters so mitmproxy's CertStore.load_dhparam()
+# finds mitmproxy-dhparam.pem without needing write access to confdir.
+_FFDHE2048_PEM = """\
+-----BEGIN DH PARAMETERS-----
+MIIBCAKCAQEA//////////+t+FRYortKmq/cViAnPTzx2LnFg84tNpWp4TZBFGQz
++8yTnc4kmz75fS/jY2MMddj2gbICrsRhetPfHtXV/WVhJDP1H18GbtCFY2VVPe0a
+87VXE15/V8k1mE8McODmi3fipona8+/och3xWKE2rec1MKzKT0g6eXq8CrGCsyT7
+YdEIqUuyyOP7uWrat2DX9GgdT0Kj3jlN9K5W7edjcrsZCwenyO4KbXCeAvzhzffi
+7MA0BM0oNC9hkXL+nOmFg/+OTxIy7vKBg8P+OxtMb61zO7X8vC7CIAXFjvGDfRaD
+ssbzSibBsu/6iGtCOGEoXJf//////////wIBAg==
+-----END DH PARAMETERS-----
+"""
+
+
+def _write_atomic(path: Path, data: bytes, mode: int) -> None:
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            os.fchmod(fh.fileno(), mode)
+            fh.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+_LEGACY_CA_FILES = (
+    "mitmproxy-ca.p12",
+    "mitmproxy-ca-cert.cer",
+    "mitmproxy-ca-cert.p12",
+)
+
+
+def ensure_ca(ca_dir: Path, *, force: bool = False) -> str:
+    """Generate the per-user mitmproxy CA directly via openssl (keeps mitmdump read-only on ca/)."""
+    ca_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ca_dir.chmod(0o700)
+    ca_cert = ca_dir / "mitmproxy-ca-cert.pem"
+    ca_key = ca_dir / "mitmproxy-ca.pem"
+    dhparam = ca_dir / "mitmproxy-dhparam.pem"
+
+    if ca_cert.exists() and ca_key.exists() and not force:
+        if not dhparam.exists():
+            try:
+                _write_atomic(dhparam, _FFDHE2048_PEM.encode("ascii"), 0o644)
+            except OSError as exc:
+                return f"  FAILED   {dhparam} ({exc})"
+        return f"  kept     {ca_cert}"
+
+    openssl = shutil.which("openssl")
+    if not openssl:
+        return "  MISSING  openssl -- install openssl to generate the egress CA"
+
+    try:
+        with tempfile.TemporaryDirectory(dir=ca_dir) as td:
+            tmp = Path(td)
+            key_tmp = tmp / "key.pem"
+            cert_tmp = tmp / "cert.pem"
+            subprocess.run(
+                [
+                    openssl, "req", "-x509",
+                    "-newkey", "rsa:2048", "-nodes",
+                    "-sha256", "-days", "3650",
+                    "-subj", "/CN=mitmproxy/O=mitmproxy",
+                    "-addext", "basicConstraints=critical,CA:TRUE",
+                    "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+                    "-addext", "extendedKeyUsage=serverAuth",
+                    "-addext", "subjectKeyIdentifier=hash",
+                    "-keyout", str(key_tmp),
+                    "-out", str(cert_tmp),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            key_bytes = key_tmp.read_bytes()
+            cert_bytes = cert_tmp.read_bytes()
+        _write_atomic(ca_key, key_bytes + cert_bytes, 0o600)
+        _write_atomic(ca_cert, cert_bytes, 0o644)
+        _write_atomic(dhparam, _FFDHE2048_PEM.encode("ascii"), 0o644)
+        for stale in _LEGACY_CA_FILES:
+            (ca_dir / stale).unlink(missing_ok=True)
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or exc.stdout or "").strip() or f"exit {exc.returncode}"
+        return f"  FAILED   {ca_cert} ({detail})"
+    except OSError as exc:
+        return f"  FAILED   {ca_cert} ({exc})"
+    return f"  wrote    {ca_cert}"
+
+
 def _write(path: Path, content: str, *, force: bool = False) -> str:
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists() and not force:
@@ -96,7 +188,7 @@ def user_setup(force: bool = False) -> int:
 
     for d in (
         CONFIG_DIR, PROJECTS_DIR, TEMPLATES_DIR, MODULES_DIR,
-        DATA_DIR, CACHE_DIR, LOG_DIR, DATA_DIR / "ca",
+        DATA_DIR, CACHE_DIR, LOG_DIR,
     ):
         d.mkdir(parents=True, exist_ok=True)
     print(f"  ready    {CONFIG_DIR}")
@@ -114,27 +206,11 @@ def user_setup(force: bool = False) -> int:
         for name in shipped:
             print(f"  ownenv build {name}")
 
-    ca = DATA_DIR / "ca" / "mitmproxy-ca-cert.pem"
-    if ca.exists() and not force:
-        print(f"  kept     {ca}")
+    print(ensure_ca(DATA_DIR / "ca", force=force))
+    if mitmdump := find_tool("mitmdump"):
+        print(f"  ready    mitmdump ({mitmdump})")
     else:
-        mitmdump = find_tool("mitmdump")
-        if not mitmdump:
-            print("  MISSING  mitmdump -- install ownenv-mitmproxy, or: uv tool install mitmproxy")
-        else:
-            proc = subprocess.Popen(
-                [mitmdump, "--set", f"confdir={DATA_DIR / 'ca'}", "-p", "0", "-n", "-q"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            try:
-                for _ in range(60):
-                    if ca.exists():
-                        break
-                    time.sleep(0.5)
-            finally:
-                systemd.stop_all([proc])
-            print(f"  {'wrote   ' if ca.exists() else 'FAILED  '} {ca}")
+        print("  MISSING  mitmdump -- install ownenv-mitmproxy, or: uv tool install mitmproxy")
 
     unit_dir = Path.home() / ".config/systemd/user"
     unit = "ownenv@.service"

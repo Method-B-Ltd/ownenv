@@ -35,6 +35,147 @@ from .config import (
 )
 
 MIN_MITMPROXY = 12
+MITM_MEMORY_MAX = "1G"
+MITM_TASKS_MAX = "256"
+MITM_LIMIT_NOFILE = 131072
+MITM_STOP_TIMEOUT_S = 15
+_MITM_ENV_KEYS = ("PATH", "HOME", "LANG", "TZ")
+
+
+def _mitm_env(extra: dict[str, str]) -> dict[str, str]:
+    """Build a minimal environment for mitmdump, stripping host secrets and session vars."""
+    base = {
+        k: v for k, v in os.environ.items()
+        if k in _MITM_ENV_KEYS or k.startswith("LC_")
+    }
+    return {**base, "PYTHONDONTWRITEBYTECODE": "1", **extra}
+
+
+_MITM_UNIT_PREFIX = "ownenv-mitm-"
+_MITM_UNIT_SUFFIX = ".service"
+
+
+def mitm_unit(name: str) -> str:
+    return f"{_MITM_UNIT_PREFIX}{name}{_MITM_UNIT_SUFFIX}"
+
+
+def _mitm_run_cmd(
+    name: str,
+    argv: list[str],
+    env: dict[str, str],
+) -> list[str]:
+    """Build the `systemd-run --user` command launching mitmdump in a hardened transient unit."""
+    env_bin = shutil.which("env") or "/usr/bin/env"
+    env_args = [f"{k}={v}" for k, v in sorted(env.items())]
+    return [
+        "systemd-run", "--user",
+        f"--unit={mitm_unit(name)}",
+        f"--description=ownenv egress proxy ({name})",
+        "--service-type=simple",
+        "--expand-environment=no",
+        "--quiet",
+        "-p", "NoNewPrivileges=yes",
+        "-p", f"MemoryMax={MITM_MEMORY_MAX}",
+        "-p", f"TasksMax={MITM_TASKS_MAX}",
+        "-p", f"LimitNOFILE={MITM_LIMIT_NOFILE}",
+        "-p", "UMask=0077",
+        "-p", "RestrictNamespaces=yes",
+        "-p", "LockPersonality=yes",
+        "-p", "RestrictRealtime=yes",
+        "-p", "KillMode=mixed",
+        "-p", f"TimeoutStopSec={MITM_STOP_TIMEOUT_S}",
+        "-p", "StandardOutput=journal",
+        "-p", "StandardError=journal",
+        "--", env_bin, "-i", "--", *env_args, *argv,
+    ]
+
+
+class _MitmUnit:
+    """Handle for a transient `systemd --user` unit running mitmdump."""
+
+    def __init__(self, unit: str) -> None:
+        self.unit = unit
+
+    def poll(self) -> int | None:
+        r = systemd.systemctl(
+            "show", self.unit, "-p", "ActiveState,ExecMainCode,ExecMainStatus,Result", check=False,
+        )
+        if r.returncode != 0:
+            return None
+        props = dict(
+            line.split("=", 1) for line in r.stdout.splitlines() if "=" in line
+        )
+        if "ActiveState" not in props:
+            return None
+        if props["ActiveState"] in ("active", "activating", "reloading"):
+            return None
+        try:
+            status = int(props.get("ExecMainStatus", "0"))
+        except ValueError:
+            status = 1
+        if status != 0:
+            # Negate signal number for CLD_KILLED/CLD_DUMPED to match Popen.poll().
+            if props.get("ExecMainCode") in ("2", "3"):
+                return -status
+            return status
+        return 0 if props.get("Result", "success") == "success" else 1
+
+    def stop(self) -> None:
+        r = systemd.systemctl("stop", self.unit, check=False)
+        if r.returncode == 124:
+            systemd.systemctl("kill", "-s", "KILL", self.unit, check=False, timeout=10)
+        systemd.systemctl("reset-failed", self.unit, check=False)
+
+
+def mitm_units() -> list[str]:
+    """Names of loaded non-inactive `ownenv-mitm-*.service` units (active, activating, failed, ...)."""
+    r = systemd.systemctl(
+        "list-units", "--all", "--no-legend", "--no-pager", "--plain",
+        "--type=service", f"{_MITM_UNIT_PREFIX}*{_MITM_UNIT_SUFFIX}",
+        check=False,
+    )
+    if r.returncode != 0:
+        return []
+    names: list[str] = []
+    for line in r.stdout.splitlines():
+        fields = line.split()
+        if len(fields) < 3:
+            continue
+        unit, _load, active = fields[0], fields[1], fields[2]
+        if active == "inactive":
+            continue
+        if unit.startswith(_MITM_UNIT_PREFIX) and unit.endswith(_MITM_UNIT_SUFFIX):
+            names.append(unit[len(_MITM_UNIT_PREFIX):-len(_MITM_UNIT_SUFFIX)])
+    return names
+
+
+def stop_mitm(name: str) -> None:
+    _MitmUnit(mitm_unit(name)).stop()
+
+
+def _start_mitm(
+    name: str,
+    argv: list[str],
+    env: dict[str, str],
+) -> _MitmUnit:
+    unit = mitm_unit(name)
+    handle = _MitmUnit(unit)
+    handle.stop()
+    try:
+        r = subprocess.run(
+            _mitm_run_cmd(name, argv, env),
+            text=True, capture_output=True, timeout=systemd.SYSTEMCTL_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired:
+        handle.stop()
+        raise RuntimeError(f"timed out starting {unit}") from None
+    except BaseException:
+        handle.stop()
+        raise
+    if r.returncode != 0:
+        handle.stop()
+        raise RuntimeError(f"could not start {unit}: {r.stderr.strip() or r.stdout.strip()}")
+    return handle
 
 
 def route_note() -> str:
@@ -313,16 +454,12 @@ def _stage_addon(src: Path, dest: Path) -> Path:
 
 @dataclass
 class Egress:
-    mitm: subprocess.Popen
+    mitm: _MitmUnit
     listener: subprocess.Popen
     port: int
     log: Path
     services: list[str] = field(default_factory=list)
     exposed: list[int] = field(default_factory=list)
-
-    @property
-    def procs(self) -> list[subprocess.Popen]:
-        return [self.mitm, self.listener]
 
     def denials(self, limit: int = 20) -> list[str]:
         if not self.log.exists():
@@ -384,13 +521,19 @@ def egress(
     outer = nesting.outer()
     if outer:
         env_extra["OWNENV_UPSTREAM"] = outer.proxy_spec
-    env = {**os.environ, **env_extra, **({} if outer else cache.session_env())}
+    env = _mitm_env({**env_extra, **({} if outer else cache.session_env())})
 
+    ca_dir = DATA_DIR / "ca"
     for override in ("config.yaml", "config.yml"):
-        if (DATA_DIR / "ca" / override).exists():
+        if (ca_dir / override).exists():
             raise RuntimeError(
-                f"{DATA_DIR / 'ca' / override} would override the egress proxy's "
+                f"{ca_dir / override} would override the egress proxy's "
                 f"settings; remove it"
+            )
+    for required in ("mitmproxy-ca.pem", "mitmproxy-dhparam.pem"):
+        if not (ca_dir / required).is_file():
+            raise RuntimeError(
+                f"{ca_dir / required} is missing; run `ownenv setup`"
             )
 
     launch = secrets.token_hex(8)
@@ -408,48 +551,51 @@ def egress(
         "--set", f"ssl_verify_upstream_trusted_ca={outer.ca}",
     ] if outer else []
 
-    started: list[subprocess.Popen] = []
+    unit_hint = f"journalctl --user -u {mitm_unit(name)}"
+    mitm: _MitmUnit | None = None
+    listener: subprocess.Popen | None = None
     exposed_ports = list(expose or [])
     try:
-        mitm = subprocess.Popen(
+        mitm = _start_mitm(
+            name,
             [
                 _tool("mitmdump"),
                 "--listen-host", "127.0.0.1",
                 "--listen-port", str(mitm_port),
-                "--set", f"confdir={DATA_DIR / 'ca'}",
+                "--set", f"confdir={ca_dir}",
                 "--set", "rawtcp=false",  # refuse non-HTTP(S) tunnels
+                "--set", "http3=false",   # guest forwarder is TCP-only; skip QUIC/aioquic
                 *nested_opts,
                 *[arg for a in addons for arg in ("-s", str(a))],
                 "-q",
             ],
-            env=env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.STDOUT,
+            env,
         )
-        started.append(mitm)
 
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             if mitm.poll() is not None:
-                raise RuntimeError("mitmdump exited during startup")
+                raise RuntimeError(f"mitmdump exited during startup (see: {unit_hint})")
             try:
                 with socket.create_connection(("127.0.0.1", mitm_port), timeout=0.5):
                     break
             except OSError:
                 time.sleep(0.2)
         else:
-            raise RuntimeError(f"mitmdump did not listen on {mitm_port} within 30s")
+            raise RuntimeError(
+                f"mitmdump did not listen on {mitm_port} within 30s (see: {unit_hint})"
+            )
 
         # Verify our addon actually loaded (mitmproxy fails open if an addon fails to import).
         while (loaded := _load_line(decisions, launch)) is None:
             if mitm.poll() is not None or time.monotonic() > deadline:
                 raise RuntimeError(
-                    f"the egress addon did not load (see {LOG_DIR}); refusing to run an "
-                    f"unfiltered proxy"
+                    f"the egress addon did not load (see {LOG_DIR} and `{unit_hint}`); "
+                    f"refusing to run an unfiltered proxy"
                 )
             time.sleep(0.2)
         if mitm.poll() is not None:
-            raise RuntimeError("mitmdump exited during startup")
+            raise RuntimeError(f"mitmdump exited during startup (see: {unit_hint})")
         owner = _loopback_listener_uid(mitm_port)
         if owner != os.getuid():
             raise RuntimeError(f"127.0.0.1:{mitm_port} is held by uid {owner}, not mitmdump")
@@ -496,7 +642,6 @@ def egress(
             expected,
             env=vsock_env,
         )
-        started.append(listener)
 
         yield Egress(
             mitm=mitm,
@@ -509,8 +654,10 @@ def egress(
     finally:
         # Stop vsock before mitmdump so the guest doesn't see half-torn-down proxy errors,
         # and remove staged addon files only after mitmdump exits.
-        systemd.stop_all(started[1:])
-        systemd.stop_all(started[:1])
+        if listener is not None:
+            systemd.stop_all([listener])
+        if mitm is not None:
+            mitm.stop()
         for a in addons:
             a.unlink(missing_ok=True)
         for port in exposed_ports:
