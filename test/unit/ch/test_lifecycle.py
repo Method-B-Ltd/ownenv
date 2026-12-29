@@ -253,3 +253,41 @@ def test_boot_launches_ch_with_hardening_and_clean_env(monkeypatch):
         tail = ch_cmd[sep + 1:]
         assert Path(tail[0]).name == "env" and tail[1:3] == ["-i", "--"]
         assert tail[3] == "/usr/lib/ownenv/cloud-hypervisor"
+
+
+def test_cloudhv_firmware_pairs_with_packaged_ch(monkeypatch, tmp_path):
+    from ownenv import config
+    from ownenv.vmm import ch as ch_mod
+
+    libdir = tmp_path / "libdir"
+    libdir.mkdir()
+    pkg_ch = libdir / "cloud-hypervisor"
+    pkg_fw = libdir / "CLOUDHV.fd"
+    pkg_ch.write_bytes(b"")
+    pkg_fw.write_bytes(b"")
+
+    src = tmp_path / "checkout"
+    (src / "cloudhv").mkdir(parents=True)
+    checkout_fw = src / "cloudhv" / "CLOUDHV.fd"
+    checkout_fw.write_bytes(b"")
+
+    monkeypatch.delenv("OWNENV_CLOUD_HYPERVISOR", raising=False)
+    monkeypatch.delenv("OWNENV_CLOUDHV", raising=False)
+    monkeypatch.setattr(config, "FROM_CHECKOUT", True)
+    monkeypatch.setattr(config, "_SOURCE", src)
+    monkeypatch.setattr(config, "LIBDIR", libdir)
+    monkeypatch.setattr(ch_mod, "LIBDIR", libdir)
+
+    # Fallback to packaged cloud-hypervisor pairs with packaged CLOUDHV.fd.
+    assert ch_mod.cloudhv_firmware() == str(pkg_fw)
+
+    # Explicit OWNENV_CLOUDHV override still wins.
+    monkeypatch.setenv("OWNENV_CLOUDHV", str(checkout_fw))
+    assert ch_mod.cloudhv_firmware() == str(checkout_fw)
+    monkeypatch.delenv("OWNENV_CLOUDHV")
+
+    # An in-tree cloud-hypervisor binary uses the in-tree CLOUDHV.fd.
+    local_ch = src / "cloud-hypervisor/vendor/cloud-hypervisor/target/release/cloud-hypervisor"
+    local_ch.parent.mkdir(parents=True)
+    local_ch.write_bytes(b"")
+    assert ch_mod.cloudhv_firmware() == str(checkout_fw)

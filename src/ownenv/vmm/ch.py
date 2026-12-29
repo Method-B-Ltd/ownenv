@@ -35,7 +35,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .. import access, systemd
-from ..config import built_binary
+from ..config import LIBDIR, built_binary
 from . import ABSENT, RUNNING, STOPPED, Result, VmmError, VmSpec, WorkspaceMount, chagent
 
 # Framed PTY protocol: 1-byte type + uint32 big-endian payload length.
@@ -127,6 +127,17 @@ def virtiofsd_binary() -> str:
 
 def cloudhv_firmware() -> str:
     """Locate the CLOUDHV.fd UEFI firmware (PVH ELF loaded via `--kernel`)."""
+    # When falling back to the packaged /usr/lib/ownenv/cloud-hypervisor from a
+    # checkout, pair it with the packaged CLOUDHV.fd so its AppArmor profile
+    # does not deny a vendored checkout firmware path.
+    if not os.environ.get("OWNENV_CLOUDHV"):
+        try:
+            ch_bin = Path(cloud_hypervisor_binary())
+        except VmmError:
+            ch_bin = None
+        packaged = LIBDIR / "CLOUDHV.fd"
+        if ch_bin == LIBDIR / "cloud-hypervisor" and packaged.is_file():
+            return str(packaged)
     return _resolve_bin(
         "OWNENV_CLOUDHV",
         "CLOUDHV.fd",
