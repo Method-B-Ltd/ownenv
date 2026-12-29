@@ -13,7 +13,11 @@ hostnames = { "myproj.test.example.com" = 3000 }
 
 - All hostnames resolve to one shared **front** address (`127.1.0.1` by default).
 - Each user runs their own `nginx` bound to a UID-derived **back-end** address
-  (`127.2.x.y`) with only `CAP_NET_BIND_SERVICE`.
+  (`127.2.x.y`) with only `CAP_NET_BIND_SERVICE`, confined by systemd hardening
+  (`ProtectSystem=strict`, `InaccessiblePaths=-/home -/root`, `SocketBindAllow=ipv4:tcp:443`)
+  and an AppArmor profile (`/etc/apparmor.d/ownenv-proxy`; local overrides go in
+  `/etc/apparmor.d/local/ownenv-proxy`, or disable by symlinking into
+  `/etc/apparmor.d/disable/ownenv-proxy`).
 - An nftables table (`ownenv_proxy`) DNATs `127.1.0.1:443` to the connecting
   socket UID's back-end address and rejects cross-user access and port 80.
   `ownenv-proxy-guard.service` restores the table if flushed and stops all

@@ -1,11 +1,38 @@
 #!/bin/sh
 set -e
 
+# Whether this package's kernel state (AppArmor profile or nft table) belongs
+# to this system. Duplicated in postinst (kept identical by tests).
+ownenv_live_kernel() {
+    lk_root=${1:-}
+    lk_kind=${2:-nft}
+    [ -d "$lk_root/run/systemd/system" ] || return 1
+    if [ -z "$lk_root" ] && command -v systemd-detect-virt >/dev/null 2>&1 &&
+            systemd-detect-virt --quiet --chroot; then
+        return 1
+    fi
+    if [ "$lk_kind" = apparmor ] && [ -e "$lk_root/run/systemd/container" ]; then
+        return 1
+    fi
+    return 0
+}
+
 # After the guard has been stopped (debhelper's prerm), so nothing puts it back.
-if [ "$1" = remove ] && command -v nft >/dev/null 2>&1; then
-    nft delete table ip ownenv_proxy >/dev/null 2>&1 || true
+if [ "$1" = remove ]; then
+    if command -v nft >/dev/null 2>&1 && ownenv_live_kernel "" nft; then
+        nft delete table ip ownenv_proxy >/dev/null 2>&1 || true
+    fi
+    if command -v apparmor_parser >/dev/null 2>&1 && ownenv_live_kernel "" apparmor; then
+        printf 'profile ownenv-proxy {}\n' | apparmor_parser -R >/dev/null 2>&1 || true
+    fi
+    if [ -L /etc/apparmor.d/ownenv-proxy ]; then
+        rm -f /etc/apparmor.d/ownenv-proxy
+    fi
 fi
 if [ "$1" = purge ]; then
+    if [ -L /etc/apparmor.d/disable/ownenv-proxy ]; then
+        rm -f /etc/apparmor.d/disable/ownenv-proxy
+    fi
     # The certificates are the administrator's, not ours: left in place if any
     # are still there.
     rmdir --ignore-fail-on-non-empty /etc/ownenv/proxy/certs /etc/ownenv/proxy /etc/ownenv 2>/dev/null || true

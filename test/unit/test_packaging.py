@@ -457,3 +457,123 @@ def test_mitm_postrm_and_packaging_wiring():
             capture_output=True, text=True,
         )
         assert r.returncode == 0, r.stderr
+
+
+# -- ownenv-proxy AppArmor profile & maintainer scripts ----------------------
+
+PROXY_SHARE = DEBIAN.parent / "share/proxy"
+PROXY_PROFILE = "/usr/share/ownenv/proxy/apparmor-ownenv-proxy"
+
+
+@pytest.fixture
+def proxy_aa(tmp_path):
+    return _aa_harness(tmp_path, DEBIAN, "ownenv-proxy.postinst", "ownenv-proxy")
+
+
+def test_proxy_postinst_links_loads_and_handles_opt_outs(proxy_aa):
+    proxy_aa.parser()
+    r = proxy_aa.run()
+    assert r.returncode == 0 and r.stdout == r.stderr == ""
+    assert os.readlink(proxy_aa.link) == PROXY_PROFILE
+    assert proxy_aa.loads() == [f"-r -W {proxy_aa.link}"]
+
+    # Container / chroot (no booted systemd): linked but never loaded into host kernel.
+    shutil.rmtree(proxy_aa.root / "run/systemd/system")
+    r = proxy_aa.run()
+    assert "linked but not loaded" in r.stdout and len(proxy_aa.loads()) == 1
+    (proxy_aa.root / "run/systemd/system").mkdir()
+    (proxy_aa.root / "run/systemd/container").write_text("lxc\n")
+    r = proxy_aa.run()
+    assert "linked but not loaded" in r.stdout and len(proxy_aa.loads()) == 1
+    (proxy_aa.root / "run/systemd/container").unlink()
+
+    # Admin disable link is respected.
+    (proxy_aa.root / "etc/apparmor.d/disable").mkdir()
+    (proxy_aa.root / "etc/apparmor.d/disable/ownenv-proxy").symlink_to(
+        "/etc/apparmor.d/ownenv-proxy"
+    )
+    r = proxy_aa.run()
+    assert "disabled by an admin" in r.stdout and len(proxy_aa.loads()) == 1
+    (proxy_aa.root / "etc/apparmor.d/disable/ownenv-proxy").unlink()
+
+    # Kernel AppArmor disabled -> one-line notice, no load.
+    (proxy_aa.root / "sys/module/apparmor/parameters/enabled").write_text("N\n")
+    r = proxy_aa.run()
+    assert r.returncode == 0 and "not enabled in this kernel" in r.stdout
+    (proxy_aa.root / "sys/module/apparmor/parameters/enabled").write_text("Y\n")
+
+    # Parser failure warns on stderr but does not fail package install.
+    proxy_aa.parser(rc=1)
+    r = proxy_aa.run()
+    assert r.returncode == 0 and "bad rule" in r.stderr and "did not load" in r.stderr
+
+    # Admin's own non-symlink profile file is preserved.
+    proxy_aa.parser(rc=0)
+    proxy_aa.link.unlink()
+    proxy_aa.link.write_text("profile ownenv-proxy { }\n")
+    assert proxy_aa.run().returncode == 0
+    assert not proxy_aa.link.is_symlink() and proxy_aa.link.read_text() == "profile ownenv-proxy { }\n"
+
+    # Missing apparmor package -> one-line notice, no link created.
+    shutil.rmtree(proxy_aa.root / "etc/apparmor.d")
+    r = proxy_aa.run(path_has_parser=False)
+    assert r.returncode == 0 and "apt install apparmor" in r.stdout and not proxy_aa.link.exists()
+
+
+def test_proxy_postrm_and_packaging_wiring():
+    # postinst and postrm carry identical copies of ownenv_live_kernel.
+    assert (
+        _script_function(DEBIAN, "ownenv-proxy.postinst", "ownenv_live_kernel")
+        == _script_function(DEBIAN, "ownenv-proxy.postrm", "ownenv_live_kernel")
+    )
+
+    postinst = (DEBIAN / "ownenv-proxy.postinst").read_text()
+    assert postinst.count("#DEBHELPER#") == 1
+    assert postinst.index("ownenv_apparmor\n") < postinst.index("try-restart 'ownenv-proxy@*.service'")
+
+    postrm = (DEBIAN / "ownenv-proxy.postrm").read_text()
+    remove = postrm[postrm.index('"$1" = remove'):postrm.index('"$1" = purge')]
+    assert "apparmor_parser -R" in remove and "rm -f /etc/apparmor.d/ownenv-proxy" in remove
+    assert 'ownenv_live_kernel "" apparmor' in remove
+    assert 'ownenv_live_kernel "" nft' in remove
+    purge = postrm[postrm.index('"$1" = purge'):]
+    assert "rm -f /etc/apparmor.d/disable/ownenv-proxy" in purge
+
+    install = (DEBIAN / "ownenv-proxy.install").read_text()
+    assert "share/proxy/apparmor-ownenv-proxy usr/share/ownenv/proxy/" in install
+    control = (DEBIAN / "control").read_text()
+    proxy_stanza = control[control.index("Package: ownenv-proxy"):control.index("Package: ownenv-cache")]
+    assert "apparmor," in proxy_stanza
+
+    unit_lines = [
+        line.strip() for line in (PROXY_SHARE / "ownenv-proxy@.service").read_text().splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    assert "AppArmorProfile=-ownenv-proxy" in unit_lines
+    assert "ProtectHome=yes" not in unit_lines  # ProtectHome hides /run/user (expose sockets)
+    assert any(l.startswith("InaccessiblePaths=") and "-/home" in l and "-/root" in l for l in unit_lines)
+    assert "RestrictAddressFamilies=AF_INET AF_UNIX" in unit_lines
+    assert "SocketBindAllow=ipv4:tcp:443" in unit_lines
+    assert "SocketBindDeny=any" in unit_lines
+
+    profile = (PROXY_SHARE / "apparmor-ownenv-proxy").read_text()
+    assert "profile ownenv-proxy flags=(attach_disconnected)" in profile
+    assert "capability net_bind_service," in profile
+    assert "include <abstractions/nameservice-strict>" in profile
+    assert "network unix" not in profile
+    assert "addr=@**," in profile
+    assert "peer=(addr=@**)," in profile
+    for line in profile.splitlines():
+        stripped = line.split("#", 1)[0].strip()
+        assert not re.search(r"\b[rmwkal]*[iIpPuUcC]+[xX]\b", stripped), (
+            f"proxy profile must not grant exec: {line!r}"
+        )
+        assert "@{HOME}" not in stripped, f"proxy profile must not access $HOME: {line!r}"
+
+    parser = shutil.which("apparmor_parser", path=os.environ.get("PATH", "") + ":/usr/sbin:/sbin")
+    if parser:
+        r = subprocess.run(
+            [parser, "-Q", "-K", str(PROXY_SHARE / "apparmor-ownenv-proxy")],
+            capture_output=True, text=True,
+        )
+        assert r.returncode == 0, r.stderr

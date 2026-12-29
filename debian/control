@@ -75,6 +75,7 @@ Depends:
 Recommends:
  ownenv,
  polkitd,
+ apparmor,
 Description: shared per-user HTTPS reverse proxy for ownenv projects
  Routes shared https:// test hostnames to each local user's own nginx instance
  by connecting socket UID via nftables. See /usr/share/doc/ownenv-proxy/README.md.
