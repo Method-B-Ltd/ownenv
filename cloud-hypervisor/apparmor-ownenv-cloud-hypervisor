@@ -1,0 +1,58 @@
+# AppArmor profile for /usr/lib/ownenv/cloud-hypervisor. Loaded by default on
+# package install; disable by symlinking
+# /etc/apparmor.d/ownenv-cloud-hypervisor into /etc/apparmor.d/disable/.
+#
+# Threat-model boundary: one static profile covers all of a user's VMs, so
+# AppArmor enforces host-vs-VM isolation (no IP networking, no exec, read-only
+# base/seed/firmware, no access to home/config/secrets) rather than per-VM
+# isolation between two VMs owned by the same user.
+
+abi <abi/4.0>,
+include <tunables/global>
+
+profile ownenv-cloud-hypervisor /usr/lib/ownenv/cloud-hypervisor flags=(attach_disconnected) {
+  include <abstractions/base>
+
+  # No IP networking (inet/inet6) at all; only non-abstract Unix stream sockets
+  # (filesystem sockets are path-gated below), with abstract and autobound
+  # Unix sockets explicitly denied.
+  unix (connect, send, receive) type=stream addr=none,
+  deny unix (bind) addr=auto,
+  deny unix (bind, listen, accept, connect, send, receive) addr=@**,
+  deny unix (connect, send, receive) peer=(addr=@**),
+
+  signal (receive) peer=unconfined,
+  signal (send, receive) peer=ownenv-cloud-hypervisor,
+  signal (send, receive) peer="ownenv-cloud-hypervisor//&unconfined",
+
+  # Hypervisor binary and UEFI firmware; intentionally no exec rules.
+  /usr/lib/ownenv/cloud-hypervisor mr,
+  /usr/lib/ownenv/CLOUDHV.fd r,
+
+  # KVM device.
+  /dev/kvm rw,
+
+  # Read-only base images (qcow2 backing files; `k` for CH's shared read lock)
+  # and per-VM writable overlays.
+  owner @{HOME}/.local/share/ownenv/ch/base/*/base.qcow2 rk,
+  owner @{HOME}/.local/share/ownenv/ch/state/*/overlay.qcow2 rwk,
+
+  # Per-VM runtime sockets (api.sock, vsock, vsock_*, fs-*.sock) and serial.log.
+  owner /run/user/*/ownenv-ch/*/{api.sock,vsock,vsock_*,fs-*.sock,serial.log} rw,
+  owner /run/user/*/ownenv-ch/*/api.sock.lock rwk,
+
+  # Read-only NoCloud bootstrap seed disk (`k` for CH's shared read lock).
+  owner /run/user/*/ownenv/*-seed*.img rk,
+
+  # Kernel/CPU/topology metadata read during VM creation and vCPU setup.
+  # (`maps`, `status`, `cpuinfo`, and `meminfo` come from <abstractions/base>.)
+  owner @{PROC}/@{pid}/fd/ r,
+  owner @{PROC}/@{pid}/limits r,
+  owner @{PROC}/@{pid}/stat r,
+  /sys/devices/system/cpu/** r,
+  /sys/devices/system/node/** r,
+  /sys/module/kvm*/** r,
+
+  # Custom XDG_DATA_HOME / XDG_RUNTIME_DIR / checkout binary overrides go here.
+  include if exists <local/ownenv-cloud-hypervisor>
+}

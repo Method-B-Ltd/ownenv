@@ -197,3 +197,59 @@ def test_nested_virtualisation_is_opt_in_and_round_trips(monkeypatch):
         else:
             raise AssertionError("boot() must refuse nested=True when host KVM disables nesting")
         ch.destroy("chtest")
+
+
+def test_boot_launches_ch_with_hardening_and_clean_env(monkeypatch):
+    from ownenv.vmm import ch as ch_mod
+
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp / "run"))
+        monkeypatch.setenv("XDG_DATA_HOME", str(tmp / "data"))
+        ws = tmp / "proj"
+        ws.mkdir()
+        base = tmp / "base.qcow2"
+        _tiny_qcow2(base)
+
+        ch = backend()
+        spec = VmSpec(
+            name="chtest",
+            base_image=base,
+            workspace=[WorkspaceMount(name="proj", host_path=ws, guest_path="/workspace/proj", tag="proj")],
+        )
+        ch.create(spec)
+
+        monkeypatch.setattr(ch, "ch_binary", lambda: "/usr/lib/ownenv/cloud-hypervisor")
+        monkeypatch.setattr(ch, "firmware", lambda: "/usr/lib/ownenv/CLOUDHV.fd")
+        monkeypatch.setattr(ch_mod, "virtiofsd_binary", lambda: "/usr/lib/ownenv/virtiofsd")
+        monkeypatch.setattr(ch, "_systemctl", lambda *a, **kw: subprocess.CompletedProcess(a, 0, "", ""))
+        monkeypatch.setattr(ch, "_unit_active", lambda unit: False)
+        monkeypatch.setattr(ch, "_wait_api", lambda name: None)
+
+        launched: list[list[str]] = []
+
+        def fake_run(cmd, **kw):
+            launched.append(list(cmd))
+            # Create the virtiofsd socket so _start_virtiofsd's wait loop completes.
+            if "--socket-path" in cmd:
+                Path(cmd[cmd.index("--socket-path") + 1]).touch()
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        monkeypatch.setattr(ch_mod.subprocess, "run", fake_run)
+        ch.boot("chtest")
+
+        assert len(launched) == 2
+        vfsd_cmd, ch_cmd = launched
+
+        assert "--expand-environment=no" in vfsd_cmd
+        assert "UMask=0077" not in vfsd_cmd
+        assert vfsd_cmd[vfsd_cmd.index("--") + 1] == "/usr/lib/ownenv/virtiofsd"
+
+        assert "--expand-environment=no" in ch_cmd
+        props = [ch_cmd[i + 1] for i, tok in enumerate(ch_cmd) if tok == "-p"]
+        for expected in ch_mod._CH_HARDENING:
+            assert expected in props
+        sep = ch_cmd.index("--")
+        tail = ch_cmd[sep + 1:]
+        assert Path(tail[0]).name == "env" and tail[1:3] == ["-i", "--"]
+        assert tail[3] == "/usr/lib/ownenv/cloud-hypervisor"

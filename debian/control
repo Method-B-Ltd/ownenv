@@ -60,6 +60,7 @@ Depends:
  ${misc:Depends},
 Recommends:
  ownenv,
+ apparmor,
 Description: Cloud Hypervisor VMM and CLOUDHV firmware for ownenv
  Pinned upstream Cloud Hypervisor binary and Debian cloudhv-efi UEFI firmware
  installed under /usr/lib/ownenv.

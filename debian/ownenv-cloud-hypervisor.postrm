@@ -1,0 +1,34 @@
+#!/bin/sh
+set -e
+
+# Whether this package's AppArmor profile belongs to this system's kernel.
+# Duplicated in postinst (kept identical by tests).
+ownenv_live_kernel() {
+    lk_root=${1:-}
+    [ -d "$lk_root/run/systemd/system" ] || return 1
+    if [ -z "$lk_root" ] && command -v systemd-detect-virt >/dev/null 2>&1 &&
+            systemd-detect-virt --quiet --chroot; then
+        return 1
+    fi
+    if [ -e "$lk_root/run/systemd/container" ]; then
+        return 1
+    fi
+    return 0
+}
+
+if [ "$1" = remove ]; then
+    if command -v apparmor_parser >/dev/null 2>&1 && ownenv_live_kernel; then
+        printf 'profile ownenv-cloud-hypervisor {}\n' | apparmor_parser -R >/dev/null 2>&1 || true
+    fi
+    if [ -L /etc/apparmor.d/ownenv-cloud-hypervisor ]; then
+        rm -f /etc/apparmor.d/ownenv-cloud-hypervisor
+    fi
+fi
+if [ "$1" = purge ]; then
+    if [ -L /etc/apparmor.d/disable/ownenv-cloud-hypervisor ]; then
+        rm -f /etc/apparmor.d/disable/ownenv-cloud-hypervisor
+    fi
+fi
+
+#DEBHELPER#
+exit 0

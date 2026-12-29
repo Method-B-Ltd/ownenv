@@ -46,6 +46,19 @@ PTY_EXIT = 2
 MAX_PTY_FRAME = 1 << 20
 MAX_TITLE_BYTES = 1024
 
+_CH_HARDENING = (
+    "NoNewPrivileges=yes",
+    "UMask=0077",
+    "RestrictNamespaces=yes",
+    "LockPersonality=yes",
+    "RestrictRealtime=yes",
+    "MemoryDenyWriteExecute=yes",
+    "RestrictAddressFamilies=AF_UNIX",
+    "SystemCallArchitectures=native",
+    "RestrictSUIDSGID=yes",
+    "LimitCORE=0",
+)
+
 _TITLE_PUSH = b"\x1b[22;0t"
 _TITLE_POP = b"\x1b[23;0t"
 
@@ -367,17 +380,28 @@ class CloudHypervisor:
         *,
         nice: int | None = None,
         description: str = "",
+        properties: tuple[str, ...] = (),
+        clean_env: bool = False,
     ) -> None:
         self._systemctl("reset-failed", unit)
-        cmd = ["systemd-run", "--user", f"--unit={unit}", "--service-type=simple"]
+        cmd = [
+            "systemd-run", "--user", f"--unit={unit}",
+            "--service-type=simple", "--expand-environment=no",
+        ]
         if description:
             cmd.append(f"--description={description}")
         if nice is not None:
             cmd += ["-p", f"Nice={nice}"]
+        for prop in properties:
+            cmd += ["-p", prop]
+        launch_argv = (
+            [shutil.which("env") or "/usr/bin/env", "-i", "--", *argv]
+            if clean_env else argv
+        )
         cmd += [
             "-p", "KillMode=mixed",
             "-p", f"TimeoutStopSec={self.UNIT_STOP_TIMEOUT_S}",
-            "--", *argv,
+            "--", *launch_argv,
         ]
         r = subprocess.run(cmd, text=True, capture_output=True)
         if r.returncode != 0:
@@ -533,6 +557,8 @@ class CloudHypervisor:
             self._ch_argv(spec),
             nice=19,
             description=f"ownenv CH VM {name}",
+            properties=_CH_HARDENING,
+            clean_env=True,
         )
         self._wait_api(name)
 

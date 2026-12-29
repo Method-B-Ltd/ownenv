@@ -23,6 +23,7 @@ when present):
 from __future__ import annotations
 
 import json
+import os
 import shlex
 import socket
 import struct
@@ -257,8 +258,9 @@ def test_bootstrap(template_name: str, request: pytest.FixtureRequest) -> None:
         pytest.skip(f"no source image at {src}")
 
     vm_name = f"live-boot-{tmpl.name}"
-    with tempfile.TemporaryDirectory(prefix=f"ownenv-live-seed-{tmpl.name}-") as td:
-        seed = image._bootstrap_seed(tmpl, dest=Path(td) / "bootstrap-seed.img")
+    seed = config.runtime_dir() / f"live-seed-{tmpl.name}-{os.getpid()}.img"
+    try:
+        image._bootstrap_seed(tmpl, dest=seed)
         spec = VmSpec(
             name=vm_name,
             base_image=src,
@@ -281,6 +283,8 @@ def test_bootstrap(template_name: str, request: pytest.FixtureRequest) -> None:
             assert not has_kvm, "/dev/kvm should not exist when nested=False"
 
             check_selinux(vm, vm_name, image.GUEST_BIN)
+    finally:
+        seed.unlink(missing_ok=True)
 
 
 class TestSession:

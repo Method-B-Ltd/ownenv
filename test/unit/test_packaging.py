@@ -577,3 +577,131 @@ def test_proxy_postrm_and_packaging_wiring():
             capture_output=True, text=True,
         )
         assert r.returncode == 0, r.stderr
+
+
+# -- ownenv-cloud-hypervisor AppArmor profile & maintainer scripts -----------
+
+CH_DIR = DEBIAN.parent / "cloud-hypervisor"
+CH_PROFILE = "/usr/share/ownenv/cloud-hypervisor/apparmor-ownenv-cloud-hypervisor"
+
+
+@pytest.fixture
+def ch_aa(tmp_path):
+    return _aa_harness(tmp_path, DEBIAN, "ownenv-cloud-hypervisor.postinst", "ownenv-cloud-hypervisor")
+
+
+def test_ch_postinst_links_loads_and_handles_opt_outs(ch_aa):
+    ch_aa.parser()
+    r = ch_aa.run()
+    assert r.returncode == 0 and r.stdout == r.stderr == ""
+    assert os.readlink(ch_aa.link) == CH_PROFILE
+    assert ch_aa.loads() == [f"-r -W {ch_aa.link}"]
+
+    # Container / chroot (no booted systemd): linked but never loaded into host kernel.
+    shutil.rmtree(ch_aa.root / "run/systemd/system")
+    r = ch_aa.run()
+    assert "linked but not loaded" in r.stdout and len(ch_aa.loads()) == 1
+    (ch_aa.root / "run/systemd/system").mkdir()
+    (ch_aa.root / "run/systemd/container").write_text("lxc\n")
+    r = ch_aa.run()
+    assert "linked but not loaded" in r.stdout and len(ch_aa.loads()) == 1
+    (ch_aa.root / "run/systemd/container").unlink()
+
+    # Admin disable link is respected.
+    (ch_aa.root / "etc/apparmor.d/disable").mkdir()
+    (ch_aa.root / "etc/apparmor.d/disable/ownenv-cloud-hypervisor").symlink_to(
+        "/etc/apparmor.d/ownenv-cloud-hypervisor"
+    )
+    r = ch_aa.run()
+    assert "disabled by an admin" in r.stdout and len(ch_aa.loads()) == 1
+    (ch_aa.root / "etc/apparmor.d/disable/ownenv-cloud-hypervisor").unlink()
+
+    # Kernel AppArmor disabled -> one-line notice, no load.
+    (ch_aa.root / "sys/module/apparmor/parameters/enabled").write_text("N\n")
+    r = ch_aa.run()
+    assert r.returncode == 0 and "not enabled in this kernel" in r.stdout and len(ch_aa.loads()) == 1
+    (ch_aa.root / "sys/module/apparmor/parameters/enabled").write_text("Y\n")
+
+    # Parser failure warns on stderr but does not fail package install.
+    ch_aa.parser(rc=1)
+    r = ch_aa.run()
+    assert r.returncode == 0 and "bad rule" in r.stderr and "did not load" in r.stderr and len(ch_aa.loads()) == 2
+
+    # Admin's own non-symlink profile file is preserved.
+    ch_aa.parser(rc=0)
+    ch_aa.link.unlink()
+    ch_aa.link.write_text("profile ownenv-cloud-hypervisor { }\n")
+    assert ch_aa.run().returncode == 0
+    assert not ch_aa.link.is_symlink() and ch_aa.link.read_text() == "profile ownenv-cloud-hypervisor { }\n"
+
+    # Missing apparmor package -> one-line notice, no link created.
+    shutil.rmtree(ch_aa.root / "etc/apparmor.d")
+    r = ch_aa.run(path_has_parser=False)
+    assert r.returncode == 0 and "apt install apparmor" in r.stdout and not ch_aa.link.exists()
+
+
+def test_ch_postrm_and_packaging_wiring():
+    from ownenv.vmm.ch import _CH_HARDENING
+
+    assert (
+        _script_function(DEBIAN, "ownenv-cloud-hypervisor.postinst", "ownenv_live_kernel")
+        == _script_function(DEBIAN, "ownenv-cloud-hypervisor.postrm", "ownenv_live_kernel")
+    )
+
+    postinst = (DEBIAN / "ownenv-cloud-hypervisor.postinst").read_text()
+    assert postinst.count("#DEBHELPER#") == 1
+    assert postinst.index("ownenv_apparmor\n") < postinst.index("\n#DEBHELPER#\n")
+
+    postrm = (DEBIAN / "ownenv-cloud-hypervisor.postrm").read_text()
+    remove = postrm[postrm.index('"$1" = remove'):postrm.index('"$1" = purge')]
+    assert "apparmor_parser -R" in remove and "rm -f /etc/apparmor.d/ownenv-cloud-hypervisor" in remove
+    assert "&& ownenv_live_kernel;" in remove
+    purge = postrm[postrm.index('"$1" = purge'):]
+    assert "rm -f /etc/apparmor.d/disable/ownenv-cloud-hypervisor" in purge
+
+    install = (DEBIAN / "ownenv-cloud-hypervisor.install").read_text()
+    assert "cloud-hypervisor/apparmor-ownenv-cloud-hypervisor usr/share/ownenv/cloud-hypervisor/" in install
+    stanzas = (DEBIAN / "control").read_text().split("\n\n")
+    ch_stanza = next(s for s in stanzas if s.startswith("Package: ownenv-cloud-hypervisor\n"))
+    assert "apparmor," in ch_stanza
+
+    for expected in (
+        "NoNewPrivileges=yes",
+        "UMask=0077",
+        "RestrictNamespaces=yes",
+        "LockPersonality=yes",
+        "RestrictRealtime=yes",
+        "MemoryDenyWriteExecute=yes",
+        "RestrictAddressFamilies=AF_UNIX",
+        "SystemCallArchitectures=native",
+        "RestrictSUIDSGID=yes",
+        "LimitCORE=0",
+    ):
+        assert expected in _CH_HARDENING
+
+    profile = (CH_DIR / "apparmor-ownenv-cloud-hypervisor").read_text()
+    assert "profile ownenv-cloud-hypervisor /usr/lib/ownenv/cloud-hypervisor" in profile
+    assert "network inet" not in profile
+    assert "network unix" not in profile
+    assert "addr=@**," in profile
+    assert "peer=(addr=@**)," in profile
+    assert "@{PROC}/@{pid}/task/**" not in profile
+    for line in profile.splitlines():
+        stripped = line.split("#", 1)[0].strip()
+        assert not re.search(r"\b[rmwkal]*[iIpPuUcC]+[xX]\b", stripped), (
+            f"cloud-hypervisor profile must not grant exec: {line!r}"
+        )
+        if not stripped.startswith("deny ") and (
+            "/ch/base/" in stripped or "seed" in stripped or "CLOUDHV.fd" in stripped
+        ):
+            assert not (set("wa") & set(stripped.rsplit(None, 1)[-1])), (
+                f"cloud-hypervisor profile must keep base/seed/firmware read-only: {line!r}"
+            )
+
+    parser = shutil.which("apparmor_parser", path=os.environ.get("PATH", "") + ":/usr/sbin:/sbin")
+    if parser:
+        r = subprocess.run(
+            [parser, "-Q", "-K", str(CH_DIR / "apparmor-ownenv-cloud-hypervisor")],
+            capture_output=True, text=True,
+        )
+        assert r.returncode == 0, r.stderr

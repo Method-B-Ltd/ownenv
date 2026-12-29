@@ -119,6 +119,7 @@ jobs:
           apparmor_parser -Q -K /usr/share/ownenv-mitmproxy/apparmor-ownenv-mitmdump
           apparmor_parser -Q -K /usr/share/ownenv/cache/apparmor-ownenv-cache
           apparmor_parser -Q -K /usr/share/ownenv/proxy/apparmor-ownenv-proxy
+          apparmor_parser -Q -K /usr/share/ownenv/cloud-hypervisor/apparmor-ownenv-cloud-hypervisor
       - name: Run egress addon tests against installed mitmdump
         run: |
           test_user=$(id -u ubuntu >/dev/null 2>&1 && echo ubuntu || echo nobody)
