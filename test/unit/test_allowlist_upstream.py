@@ -2,7 +2,7 @@
 outer session's proxy, local ones do not, and the guest cannot reach that proxy
 itself (ownenv.nesting).
 
-Against a stub of mitmproxy (test/mitmstub.py); test/egress-addon.sh repeats
+Against a stub of mitmproxy (test/unit/mitmstub.py); test/egress-addon.sh repeats
 the important cases with a real mitmdump standing in for the outer layer.
 """
 

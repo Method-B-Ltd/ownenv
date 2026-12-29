@@ -1,6 +1,6 @@
 # Integration tests
 
-What the unit tests (`test/test_*.py`) cannot reach: real VMs, virtiofsd's
+What the unit tests (`test/unit/`) cannot reach: real VMs, virtiofsd's
 rules, egress through mitmproxy, `expose`, and the reverse proxy. Run on a
 machine (or VM with nested virtualisation) where breaking things is fine: the
 setup installs packages, edits `/etc/hosts`, adds a user, and installs a test CA.
@@ -22,13 +22,9 @@ user is logged in -- setup-host.sh enables lingering for it.
 
 ## Running
 
-    uv run --no-project --with pytest pytest        # unit tests, no VMs
-    sh test/egress-addon.sh                         # the egress addon against a real mitmdump
-    sh test/cache-listener-rule.sh                  # the cache's nft listener rule, in the kernel (sudo)
-
-    # a session, with the sandbox rules checked from inside it
-    cd ~/exposetest-root
-    test/integration/as-user ownenv up exposetest -- bash -c "$(cat test/integration/sandbox-rules.sh)"
+    uv run --no-project --with pytest pytest             # unit tests, no VMs
+    uv run --no-project --with pytest pytest test/live   # live VM, sandbox rules, balloon & nft suite
+    sh test/egress-addon.sh                              # the egress addon against a real mitmdump
 
 `egress-addon.sh`'s passthrough cases need a session left running
 (`ownenv up exposetest --keep -- true`) and the reverse proxy up

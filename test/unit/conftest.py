@@ -20,7 +20,7 @@ for var, sub in (("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "data"),
                  ("XDG_RUNTIME_DIR", "run")):
     os.environ[var] = str(_XDG / sub)
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 from ownenv import config, nesting  # noqa: E402
 

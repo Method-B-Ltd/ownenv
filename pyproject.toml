@@ -22,4 +22,5 @@ packages = ["src/ownenv"]
 
 # Tests are run from a checkout with: uv run --no-project --with pytest pytest
 [tool.pytest.ini_options]
-testpaths = ["test"]
+pythonpath = ["src"]
+testpaths = ["test/unit"]

@@ -2,13 +2,10 @@
 
 import os
 import subprocess
-import sys
 import tempfile
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
-
-from ownenv.vmm import ABSENT, STOPPED, VmSpec, WorkspaceMount, backend  # noqa: E402
+from ownenv.vmm import ABSENT, STOPPED, VmSpec, WorkspaceMount, backend
 
 
 def _tiny_qcow2(path: Path) -> None:

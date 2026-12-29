@@ -32,7 +32,7 @@ TABLE = "ownenv_proxy"
 SERVED_PORTS = "{ 443 }"
 NGINX_PORTS = "{ 80, 443 }"
 
-# Kept in sync with ownenv.config (verified by test/test_proxy_helper.py).
+# Kept in sync with ownenv.config (verified by test/unit/test_proxy_helper.py).
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}\Z")
 HOSTNAME_RE = re.compile(
     r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"

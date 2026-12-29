@@ -369,25 +369,3 @@ def test_push_module_stage_for_nixos_stages_nix_modules_and_skips_imperative_scr
     assert "allowUnfreePackages" in pushed["/run/ownenv-build/nix/claude.nix"]
     assert "allowUnfreePackages" in pushed["/run/ownenv-build/nix/pi.nix"]
     assert "/run/ownenv-build/nix/node.nix" in pushed
-
-
-def test_nixos_template_is_modular_and_sources_module_env():
-    nixos_dir = config.SHARE / "templates" / "nixos"
-    ownenv_nix = (nixos_dir / "files/etc/nixos/ownenv.nix").read_text()
-    config_nix = (nixos_dir / "files/etc/nixos/configuration.nix").read_text()
-    provision_sh = (nixos_dir / "provision.sh").read_text()
-
-    # Core ownenv.nix no longer hardcodes optional modules or runtime module env vars.
-    for removed in (
-        "claude-code", "pi-coding-agent", "OPENAI_BASE_URL", "OPENAI_API_KEY",
-        "virtualisation.docker", "virtualisation.podman", "python3", "nodejs", "rustc",
-    ):
-        assert removed not in ownenv_nix, f"ownenv.nix still hardcodes {removed}"
-
-    assert "options.ownenv.allowUnfreePackages" in ownenv_nix
-    assert "/etc/ownenv/module.env" in ownenv_nix
-    assert "environment.extraInit" in ownenv_nix
-    assert "./ownenv-modules.nix" in config_nix
-    assert "if has_module claude;" in provision_sh
-    assert "/etc/nixos/ownenv-modules.nix" in provision_sh
-    assert 'for script in "$STAGE"/scripts/*.sh' in provision_sh

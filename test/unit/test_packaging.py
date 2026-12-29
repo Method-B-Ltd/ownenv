@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-DEBIAN = Path(__file__).resolve().parent.parent / "debian"
+DEBIAN = Path(__file__).resolve().parents[2] / "debian"
 RULE = (DEBIAN.parent / "share/proxy/50-ownenv-proxy.rules").read_text()
 
 
@@ -259,7 +259,7 @@ def test_the_deb_renders_units_the_same_way_setup_does():
         assert "/usr/bin/ownenv" in text
         assert "{" not in text.replace("${", ""), "an unfilled placeholder is left"
 
-    rules = Path(__file__).resolve().parents[1] / "debian" / "rules"
+    rules = Path(__file__).resolve().parents[2] / "debian" / "rules"
     body = rules.read_text()
     assert "render-units" in body, "debian/rules must use the shared renderer script"
     assert "SESSION_UNIT.format" not in body, (

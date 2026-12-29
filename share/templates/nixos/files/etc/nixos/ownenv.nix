@@ -38,6 +38,11 @@ in
     nix.settings.http-connections = 5;
 
     environment.variables = {
+      # networking.proxy.* only exports lowercase http_proxy/https_proxy/no_proxy;
+      # match Ubuntu/Debian/Fedora by also exporting the uppercase variants.
+      HTTP_PROXY = proxy;
+      HTTPS_PROXY = proxy;
+      NO_PROXY = noProxy;
       SSL_CERT_FILE = caBundle;
       GIT_SSL_CAINFO = caBundle;
     };
@@ -69,6 +74,9 @@ in
       after = [ "multi-user.target" ];
       wants = [ "multi-user.target" ];
       wantedBy = [ "multi-user.target" ];
+      # Interactive session shells run inside this unit's cgroup, so
+      # nixos-rebuild switch must never restart it out from under the user.
+      restartIfChanged = false;
       environment.PATH = lib.mkForce "/run/wrappers/bin:/run/current-system/sw/bin";
       serviceConfig = {
         ExecStart = "${guestBin} agent";
@@ -81,6 +89,7 @@ in
 
     systemd.services.ownenv-egress = {
       description = "ownenv egress forwarder (guest TCP -> host vsock)";
+      restartIfChanged = false;
       serviceConfig = {
         Type = "exec";
         EnvironmentFile = "/etc/ownenv/session.env";

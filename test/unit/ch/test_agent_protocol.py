@@ -3,14 +3,11 @@ from __future__ import annotations
 
 import json
 import socket
-import sys
 import tempfile
 import threading
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
-
-from ownenv.vmm import chagent  # noqa: E402
+from ownenv.vmm import chagent
 
 
 class _Mock:

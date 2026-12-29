@@ -1,7 +1,7 @@
 """allowlist.py's side of the package cache: the one connection it lets reach
 the cache, and the token header it strips from everything a guest sends.
 
-Against a stub of mitmproxy (test/mitmstub.py); test/egress-addon.sh repeats
+Against a stub of mitmproxy (test/unit/mitmstub.py); test/egress-addon.sh repeats
 the important cases in a real mitmdump.
 """
 

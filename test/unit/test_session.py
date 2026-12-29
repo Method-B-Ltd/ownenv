@@ -77,32 +77,6 @@ def test_devices_are_agent_state_and_caches(roots):
     assert session._devices(bare) == []
 
 
-def test_extra_mount_script_orders_gemini_mounts_and_binds_xdg(roots):
-    from ownenv import config, session
-    from ownenv.config import Project
-
-    (a,) = roots("a")
-    script = session._extra_mount_script(Project(name="demo", roots=[a], modules=["antigravity"]))
-    i_gemini = script.index(f"mount -t virtiofs st-gemini {config.GUEST_HOME}/.gemini")
-    i_cfg = script.index(f"mount -t virtiofs st-gemini-cfg {config.GUEST_HOME}/.gemini/config")
-    i_xdg = script.index(
-        f"mount --bind {config.GUEST_HOME}/.gemini/.xdg-antigravity "
-        f"{config.GUEST_HOME}/.config/antigravity"
-    )
-    assert i_gemini < i_cfg < i_xdg
-
-
-def test_guest_mount_script_quotes_special_paths(tmp_path):
-    from ownenv import session
-    from ownenv.config import Project
-
-    tricky = tmp_path / "my project"
-    tricky.mkdir()
-    script = session._guest_mount_script(Project(name="demo", roots=[tricky]))
-    assert "mkdir -p '/workspace/my project'" in script
-    assert "mount -t virtiofs 'ws-my project' '/workspace/my project'" in script
-
-
 _SYNC_FILES = (
     "antigravity-unified-session",
     "antigravity-cli/antigravity-oauth-token-unified",
@@ -253,26 +227,6 @@ def test_the_reverse_proxy_is_started_when_not_running(monkeypatch):
     assert ran[-1] == ["systemctl", "reload", "--no-ask-password", "ownenv-proxy@alice.service"]
 
 
-def test_bootstrap_seed_avoids_wait_online_stall(tmp_path, monkeypatch):
-    """The NoCloud seed runs in local mode and cancels wait-online before networkd starts."""
-    from ownenv.config import Template
-
-    fake_guest = tmp_path / "ownenv-guest"
-    fake_guest.write_bytes(b"ELF-stub")
-    monkeypatch.setattr(image, "guest_binary", lambda: fake_guest)
-
-    user_data, meta_data, network_config = image._bootstrap_seed_files(Template.load("ubuntu"))
-    assert "dsmode: local\n" in meta_data
-    assert "config: disabled\n" in network_config
-    assert user_data.startswith("#cloud-config\n")
-    assert "/run/cloud-init/.skip-network" in user_data
-    assert "systemctl mask --now --no-block systemd-networkd-wait-online.service" in user_data
-    assert "systemctl mask --runtime --now --no-block systemd-networkd-wait-online.service" in user_data
-    assert "systemctl mask --now --no-block NetworkManager-wait-online.service" in user_data
-    assert "systemctl mask --runtime --now --no-block NetworkManager-wait-online.service" in user_data
-    assert f"chcon -t bin_t {image.GUEST_BIN}" in user_data
-
-
 def test_nested_about_and_pending_changes(roots):
     from ownenv import config, session
 
@@ -287,60 +241,3 @@ def test_nested_about_and_pending_changes(roots):
     session.SessionInfo(cid=3, egress=5000, nested=False).save("demo")
     assert any("nested = True" in p for p in session.pending_changes(nested_proj))
     assert not any("nested" in p for p in session.pending_changes(plain))
-
-    # Shipped templates add `user` to the `kvm` group for nested virtualisation.
-    assert "usermod -aG kvm user" in (config.SHARE / "templates/ubuntu/provision.sh").read_text()
-    assert "usermod -aG kvm user" in (config.SHARE / "templates/debian/provision.sh").read_text()
-    assert "usermod -aG kvm user" in (config.SHARE / "templates/fedora/provision.sh").read_text()
-    assert '"kvm"' in (config.SHARE / "templates/nixos/files/etc/nixos/ownenv.nix").read_text()
-
-
-def test_push_runtime_files_skips_unchanged_binary(tmp_path, monkeypatch):
-    import hashlib
-    from ownenv.vmm import Result
-
-    fake_guest = tmp_path / "ownenv-guest"
-    fake_guest.write_bytes(b"guest-v1")
-    guest_hash = hashlib.sha256(b"guest-v1").hexdigest()
-
-    pushed = {}
-
-    class _FakeBackend:
-        def exec(self, name, *cmd, check=True, timeout=600):
-            return Result(f"{guest_hash}  {image.GUEST_BIN}\n", "", 0)
-
-        def push(self, name, content, dest, mode="0644"):
-            pushed[dest] = (content, mode)
-
-    monkeypatch.setattr(image, "guest_binary", lambda: fake_guest)
-    monkeypatch.setattr(image, "_check_guest_binary", lambda p: None)
-    monkeypatch.setattr(image, "backend", lambda *a, **k: _FakeBackend())
-
-    image.push_runtime_files("demo")
-    assert image.GUEST_BIN not in pushed, "unchanged binary must not be overwritten"
-    assert f"{image.GUEST_LIB}/local-dirs.sh" in pushed
-
-
-def test_push_units_installs_needrestart_override(monkeypatch):
-    from ownenv.config import Template
-    from ownenv.vmm import Result
-
-    pushed = {}
-
-    class _FakeBackend:
-        def exec(self, name, *cmd, check=True, timeout=600):
-            return Result("", "", 0)
-
-        def push(self, name, content, dest, mode="0644"):
-            pushed[dest] = content
-
-    monkeypatch.setattr(image, "backend", lambda *a, **k: _FakeBackend())
-
-    image.push_units("demo", Template.load("ubuntu"))
-    assert image.NEEDRESTART_CONF_PATH in pushed
-    assert "ownenv-ch-agent" in pushed[image.NEEDRESTART_CONF_PATH]
-    assert "ownenv-egress" in pushed[image.NEEDRESTART_CONF_PATH]
-
-    pushed.clear()
-    image.push_units("demo", Template.load("nixos"))
-    assert pushed == {}

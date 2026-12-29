@@ -1,6 +1,6 @@
 """cache_route.py: the host list, the routing decision, the flow rewrite, the
 token, the order check, and how a failure of the cache is reported -- against a
-stub of mitmproxy (test/mitmstub.py). test/egress-addon.sh runs it in a real
+stub of mitmproxy (test/unit/mitmstub.py). test/egress-addon.sh runs it in a real
 mitmdump.
 """
 

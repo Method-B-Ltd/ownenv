@@ -13,7 +13,7 @@ import sys
 import types
 from pathlib import Path
 
-SHARE = Path(__file__).resolve().parent.parent / "share"
+SHARE = Path(__file__).resolve().parents[2] / "share"
 _ids = itertools.count(1)
 
 

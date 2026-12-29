@@ -366,7 +366,7 @@ def _bootstrap_seed_files(tmpl: Template) -> tuple[str, str, str]:
     return user_data, meta_data, network_config
 
 
-def _bootstrap_seed(tmpl: Template) -> Path:
+def _bootstrap_seed(tmpl: Template, *, dest: Path | None = None) -> Path:
     """Build a read-only CIDATA seed image that installs and starts the guest agent."""
     for tool in ("mkfs.vfat", "mcopy"):
         if shutil.which(tool) is None:
@@ -376,9 +376,8 @@ def _bootstrap_seed(tmpl: Template) -> Path:
             )
     user_data, meta_data, network_config = _bootstrap_seed_files(tmpl)
 
-    d = runtime_dir()
-    d.mkdir(parents=True, exist_ok=True)
-    seed = d / "build-seed.img"
+    seed = dest if dest is not None else runtime_dir() / "build-seed.img"
+    seed.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as td:
         tdp = Path(td)
         (tdp / "user-data").write_text(user_data)
