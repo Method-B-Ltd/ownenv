@@ -66,6 +66,7 @@ TEMPLATE_PROBE_URLS = {
     "ubuntu": "https://security.ubuntu.com/ubuntu/dists/resolute/InRelease",
     "debian": "https://deb.debian.org/debian/dists/trixie/InRelease",
     "fedora": "https://dl.fedoraproject.org/pub/fedora/linux/releases/45/Everything/x86_64/os/repodata/repomd.xml",
+    "arch": "https://geo.mirror.pkgbuild.com/core/os/x86_64/core.db",
     "nixos": "https://cache.nixos.org/nix-cache-info",
 }
 
@@ -550,6 +551,11 @@ exit "$failed"
             checks.append(
                 'repos=$(sudo dnf5 repo list --enabled | awk "NR>1 {print \\$1}" | sort | tr "\\n" " "); '
                 'test "$repos" = "fedora updates "'
+            )
+        elif tmpl.pkg_manager == "pacman":
+            checks.append(
+                'repos=$(pacman-conf --repo-list | sort | tr "\\n" " "); '
+                'test "$repos" = "core extra " && sudo pacman -Sy --noconfirm >/dev/null'
             )
         elif tmpl.pkg_manager == "nix":
             checks.append("nix --version")

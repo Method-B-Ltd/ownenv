@@ -232,7 +232,12 @@ def grow_root_filesystem(name: str) -> None:
         dev=${{src%%\\[*}}
         fstype=$(findmnt -no FSTYPE /)
         disk=/dev/$(lsblk -no PKNAME "$dev" | head -1)
-        growpart "$disk" "${{dev##*[!0-9]}}" || true
+        part=${{dev##*[!0-9]}}
+        if command -v growpart >/dev/null 2>&1; then
+            growpart "$disk" "$part" || true
+        elif command -v sfdisk >/dev/null 2>&1; then
+            printf ', +\\n' | sfdisk --no-reread -N "$part" "$disk" && partx -u "$disk" || true
+        fi
         case "$fstype" in
             btrfs) btrfs filesystem resize max / || true ;;
             xfs)   xfs_growfs / || true ;;
@@ -309,8 +314,8 @@ def _bootstrap_seed_files(tmpl: Template) -> tuple[str, str, str]:
         f"{{ chcon -t bin_t {GUEST_BIN} 2>/dev/null || true; "
         f"restorecon {unit_path} 2>/dev/null || true; }} || true"
     )
-    # --no-block on declarative images (NixOS) avoids deadlocking cloud-final
-    # against multi-user.target, which ownenv-ch-agent is ordered after.
+    # --no-block avoids deadlocking cloud-final against multi-user.target,
+    # which ownenv-ch-agent is ordered after (e.g. NixOS and Arch cloud-init).
     start_lines = (
         f'  - [ sh, -c, "{selinux_relabel}" ]\n'
         "  - [ systemctl, daemon-reload ]\n"
@@ -318,24 +323,24 @@ def _bootstrap_seed_files(tmpl: Template) -> tuple[str, str, str]:
         if tmpl.declarative_units else
         f'  - [ sh, -c, "{selinux_relabel}" ]\n'
         "  - [ systemctl, daemon-reload ]\n"
-        "  - [ systemctl, enable, --now, ownenv-ch-agent.service ]\n"
+        "  - [ systemctl, enable, --now, --no-block, ownenv-ch-agent.service ]\n"
     )
     # Disable cloud-init's growpart/resize_rootfs so it does not race our
     # grow_root_filesystem() and trigger ext4 errors=remount-ro.
     # Run NoCloud in local mode (`dsmode: local`) so bootcmd executes during
     # cloud-init-local (Before=network-pre.target, before networkd/NM wait-online
     # start): touching .skip-network prevents cloud-init-network from waiting
-    # 120s for a non-existent NIC, and masking --now --no-block cancels the
-    # queued wait-online job for network-online.target (with --runtime fallback
-    # for read-only /etc/systemd/system on declarative images like NixOS).
+    # 120s for a non-existent NIC, and masking --now --no-block cancels queued
+    # wait-online and time-wait-sync jobs (with --runtime fallback for read-only
+    # /etc/systemd/system on declarative images like NixOS).
     skip_wait_online = (
         "touch /run/cloud-init/.skip-network 2>/dev/null || true; "
-        "systemctl mask --now --no-block systemd-networkd-wait-online.service 2>/dev/null "
-        "|| systemctl mask --runtime --now --no-block systemd-networkd-wait-online.service "
-        "2>/dev/null || true; "
-        "systemctl mask --now --no-block NetworkManager-wait-online.service 2>/dev/null "
-        "|| systemctl mask --runtime --now --no-block NetworkManager-wait-online.service "
-        "2>/dev/null || true"
+        "for u in systemd-networkd-wait-online.service "
+        "NetworkManager-wait-online.service "
+        "systemd-time-wait-sync.service; do "
+        "systemctl mask --now --no-block $u 2>/dev/null "
+        "|| systemctl mask --runtime --now --no-block $u 2>/dev/null || true; "
+        "done"
     )
     user_data = (
         "#cloud-config\n"
@@ -512,9 +517,12 @@ def _build(
     port = _build_vsock_port(settings)
     try:
         _push_runtime(BUILD_INSTANCE, tmpl)
-        if tmpl.ca_path.startswith("/usr/local/share/ca-certificates"):
+        if tmpl.ca_path.startswith("/usr/local/share/ca-certificates/"):
             vm.exec(BUILD_INSTANCE, "update-ca-certificates")
-        elif tmpl.ca_path.startswith("/etc/pki/ca-trust/source/anchors"):
+        elif tmpl.ca_path.startswith((
+            "/etc/pki/ca-trust/source/anchors/",
+            "/etc/ca-certificates/trust-source/anchors/",
+        )):
             vm.exec(BUILD_INSTANCE, "update-ca-trust")
         _start_guest_egress(BUILD_INSTANCE, port, tmpl.ca_path)
         print("  guest egress forwarder active")

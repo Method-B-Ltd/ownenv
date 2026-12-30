@@ -27,7 +27,7 @@ def _write_module(name: str, toml: str, files: dict[str, str] | None = None) -> 
 def test_all_shipped_modules_load_and_resolve():
     avail = modules.Module.available()
     expected = {
-        "ubuntu-repos", "debian-repos", "fedora-repos", "dev-tools", "build-tools",
+        "ubuntu-repos", "debian-repos", "fedora-repos", "arch-repos", "dev-tools", "build-tools",
         "python", "node", "rust",
         "container-registries", "docker", "podman",
         "claude", "pi", "antigravity",
@@ -57,6 +57,12 @@ def test_shipped_templates():
     assert fed.os_family == "fedora" and fed.pkg_manager == "dnf"
     assert fed.requires == ["fedora-repos"]
     assert fed.ca_path == "/etc/pki/ca-trust/source/anchors/ownenv-egress.crt"
+
+    arch = Template.load("arch")
+    assert arch.name == "arch"
+    assert arch.os_family == "arch" and arch.pkg_manager == "pacman"
+    assert arch.requires == ["arch-repos"]
+    assert arch.ca_path == "/etc/ca-certificates/trust-source/anchors/ownenv-egress.crt"
 
     nix = Template.load("nixos")
     assert nix.os_family == "nixos" and nix.pkg_manager == "nix"
@@ -294,11 +300,18 @@ def test_podman_and_debian_repos_module_definitions():
     assert "dl.fedoraproject.org" in fed.allow
     assert "dl.fedoraproject.org" in fed.cacheable_hosts
 
+    arch = modules.Module.load("arch-repos")
+    assert {"geo.mirror.pkgbuild.com", "fastly.mirror.pkgbuild.com"} <= set(arch.allow)
+    assert {"geo.mirror.pkgbuild.com", "fastly.mirror.pkgbuild.com"} <= set(arch.cacheable_hosts)
+
+    imgs = modules.Module.load("linux-images")
+    assert {"geo.mirror.pkgbuild.com", "fastly.mirror.pkgbuild.com"} <= set(imgs.allow)
+
 
 def test_all_shipped_modules_compatible_with_all_shipped_templates():
     avail = modules.Module.available()
     all_resolved = modules.resolve(list(avail))
-    for tmpl_name in ("ubuntu", "debian", "fedora", "nixos"):
+    for tmpl_name in ("ubuntu", "debian", "fedora", "arch", "nixos"):
         tmpl = Template.load(tmpl_name)
         assert all_resolved.compatibility_problems(tmpl.os_family, tmpl.pkg_manager) == [], tmpl_name
 
@@ -308,6 +321,13 @@ def test_all_shipped_modules_compatible_with_all_shipped_templates():
         "antigravity", "build-tools", "claude", "dev-tools",
         "docker", "node", "pi", "podman", "python", "rust",
     } <= fed_build
+
+    # Build-time modules on Arch are recognised via packages.pacman or provision.sh.
+    arch_build = set(all_resolved.build_modules("arch", "pacman"))
+    assert {
+        "antigravity", "build-tools", "claude", "dev-tools",
+        "docker", "node", "pi", "podman", "python", "rust",
+    } <= arch_build
 
     # Build-time modules on NixOS are recognized via packages.nix, module.nix, or provision.nixos.sh.
     nix_build = set(all_resolved.build_modules("nixos", "nix"))
@@ -326,6 +346,9 @@ def test_all_shipped_modules_compatible_with_all_shipped_templates():
         "provision.sh",
     ]
     assert [p.name for p in modules.Module.load("antigravity").provision_scripts("fedora")] == [
+        "provision.sh",
+    ]
+    assert [p.name for p in modules.Module.load("antigravity").provision_scripts("arch")] == [
         "provision.sh",
     ]
 

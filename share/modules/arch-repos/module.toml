@@ -1,0 +1,9 @@
+description = "Arch Linux package archives (for Arch Linux guests or Arch-based containers)"
+allow = [
+    "geo.mirror.pkgbuild.com",
+    "fastly.mirror.pkgbuild.com",
+]
+cacheable_hosts = [
+    "geo.mirror.pkgbuild.com",
+    "fastly.mirror.pkgbuild.com",
+]

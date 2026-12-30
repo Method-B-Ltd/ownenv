@@ -19,6 +19,7 @@ local = [".venv"]
 [packages]
 apt = ["python3", "python3-venv", "python3-pip"]
 dnf = ["python3", "python3-pip"]
+pacman = ["python", "python-pip"]
 nix = ["python3", "uv"]
 
 [env]

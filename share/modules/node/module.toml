@@ -12,6 +12,7 @@ local = ["node_modules"]
 [packages]
 apt = ["nodejs", "npm"]
 dnf = ["nodejs", "nodejs-npm"]
+pacman = ["nodejs", "npm"]
 nix = ["nodejs", "pnpm"]
 
 [env]

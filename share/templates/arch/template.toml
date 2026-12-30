@@ -1,0 +1,6 @@
+source_image = "Arch Linux"
+os_family = "arch"
+pkg_manager = "pacman"
+requires = ["arch-repos"]
+ca_path = "/etc/ca-certificates/trust-source/anchors/ownenv-egress.crt"
+build_disk = "10GiB"

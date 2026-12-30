@@ -33,7 +33,7 @@ def _serve_dir(directory: Path):
     return srv, f"http://127.0.0.1:{srv.server_address[1]}"
 
 
-@pytest.mark.parametrize("name", ("ubuntu", "debian", "fedora", "nixos"))
+@pytest.mark.parametrize("name", ("ubuntu", "debian", "fedora", "arch", "nixos"))
 def test_shipped_templates_have_valid_executable_fetch_scripts(name):
     tmpl = config.Template.load(name)
     assert tmpl.fetch is not None and tmpl.fetch.is_file()
@@ -42,7 +42,7 @@ def test_shipped_templates_have_valid_executable_fetch_scripts(name):
     assert res.returncode == 0, res.stderr
 
 
-def test_debian_fedora_template_metadata_and_nixos_containerfile():
+def test_shipped_template_metadata_and_nixos_containerfile():
     deb = config.Template.load("debian")
     assert deb.os_family == "debian"
     assert deb.pkg_manager == "apt"
@@ -56,6 +56,13 @@ def test_debian_fedora_template_metadata_and_nixos_containerfile():
     assert fed.ca_path == "/etc/pki/ca-trust/source/anchors/ownenv-egress.crt"
     assert fed.about is not None and fed.about.is_file()
 
+    arch = config.Template.load("arch")
+    assert arch.os_family == "arch"
+    assert arch.pkg_manager == "pacman"
+    assert arch.requires == ["arch-repos"]
+    assert arch.ca_path == "/etc/ca-certificates/trust-source/anchors/ownenv-egress.crt"
+    assert arch.about is not None and arch.about.is_file()
+
     nix = config.Template.load("nixos")
     assert nix.dir is not None and (nix.dir / "Containerfile").is_file()
 
@@ -63,6 +70,7 @@ def test_debian_fedora_template_metadata_and_nixos_containerfile():
 @pytest.mark.parametrize("tmpl_name, env_var, img_name, sum_file, algo, star", [
     ("ubuntu", "OWNENV_UBUNTU_IMAGE_URL", "resolute-server-cloudimg-amd64.img", "SHA256SUMS", "sha256", "*"),
     ("debian", "OWNENV_DEBIAN_IMAGE_URL", "debian-13-generic-amd64.qcow2", "SHA512SUMS", "sha512", ""),
+    ("arch", "OWNENV_ARCH_IMAGE_URL", "Arch-Linux-x86_64-cloudimg.qcow2", "Arch-Linux-x86_64-cloudimg.qcow2.SHA256", "sha256", ""),
 ])
 def test_http_fetch_scripts_download_and_verify_checksums(
     tmp_path, tmpl_name, env_var, img_name, sum_file, algo, star,
@@ -205,3 +213,15 @@ def test_fetch_source_errors_when_template_has_no_fetch_script():
     (tdir / "provision.sh").write_text("#!/bin/sh\n")
     with pytest.raises(VmmError, match="has no fetch.sh"):
         image.fetch_source("manual")
+
+
+def test_bootstrap_seed_masks_wait_services_and_uses_no_block(monkeypatch, tmp_path):
+    fake_guest = tmp_path / "ownenv-guest"
+    fake_guest.write_bytes(b"guest-bin")
+    monkeypatch.setattr(image, "guest_binary", lambda: fake_guest)
+
+    user_data, _, _ = image._bootstrap_seed_files(config.Template.load("arch"))
+    assert "systemd-time-wait-sync.service" in user_data
+    assert "systemd-networkd-wait-online.service" in user_data
+    assert "NetworkManager-wait-online.service" in user_data
+    assert "enable, --now, --no-block, ownenv-ch-agent.service" in user_data

@@ -86,6 +86,7 @@ def test_default_list_and_shipped_module_hosts(cache_route, monkeypatch, tmp_pat
     assert {
         "registry.npmjs.org", "registry.yarnpkg.com",
         ".archive.ubuntu.com", ".deb.debian.org", "dl.fedoraproject.org",
+        "geo.mirror.pkgbuild.com", "fastly.mirror.pkgbuild.com",
     } <= set(hosts)
     assert all(h and " " not in h and "*" not in h for h in hosts)
 

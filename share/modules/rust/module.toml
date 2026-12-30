@@ -13,4 +13,5 @@ cacheable_hosts = [
 [packages]
 apt = ["rustc", "cargo"]
 dnf = ["rust", "cargo"]
+pacman = ["rust"]
 nix = ["rustc", "cargo"]

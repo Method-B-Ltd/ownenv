@@ -1,4 +1,4 @@
-description = "Ubuntu, Debian, Fedora, and LinuxContainers VM/container image servers"
+description = "Ubuntu, Debian, Fedora, Arch Linux, and LinuxContainers VM/container image servers"
 allow = [
     "cloud-images.ubuntu.com",
     "*.images.linuxcontainers.org",
@@ -6,4 +6,6 @@ allow = [
     "cdimage.debian.org",
     "*.ftp.acc.umu.se",
     "dl.fedoraproject.org",
+    "geo.mirror.pkgbuild.com",
+    "fastly.mirror.pkgbuild.com",
 ]
