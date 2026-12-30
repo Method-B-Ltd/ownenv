@@ -33,6 +33,8 @@ Depends:
  ownenv-mitmproxy,
  ownenv-cache (= ${binary:Version}),
  ownenv-proxy (= ${source:Version}),
+Recommends:
+ apparmor,
 Description: sandboxed Cloud Hypervisor VMs for coding agents
  Runs a coding agent in an unprivileged virtual machine with no network
  interface. Egress passes through an allowlisting HTTP(S) proxy on the host,

@@ -33,7 +33,7 @@ from .config import (
     resolve_project_modules,
     runtime_dir,
 )
-from .egress import egress, project_allow_files, route_note, stop_mitm
+from .egress import egress, project_allow_files, route_note, stop_mitm, stop_vsock
 from .vmm import RUNNING, VmSpec, WorkspaceMount, backend
 from .vmm.ch import ch_memory
 
@@ -477,6 +477,7 @@ def teardown(name: str) -> int:
     try:
         vm.stop(name, grace=SHUTDOWN_GRACE_S)
     finally:
+        stop_vsock(name)
         stop_mitm(name)
         _release_hostnames(name)
     return 0

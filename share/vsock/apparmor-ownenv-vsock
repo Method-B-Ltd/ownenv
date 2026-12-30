@@ -1,0 +1,56 @@
+# AppArmor profile for /usr/bin/ownenv-vsock. Loaded by default on package
+# install; disable by symlinking /etc/apparmor.d/ownenv-vsock into
+# /etc/apparmor.d/disable/.
+#
+# Threat-model boundary: one static profile covers all of a user's sessions,
+# so AppArmor enforces host-vs-forwarder isolation (no UDP/netlink, no exec,
+# no access to $HOME/secrets/configs/CA/disk images/CH api.sock) rather than
+# per-session isolation between two sessions owned by the same user.
+
+abi <abi/4.0>,
+include <tunables/global>
+
+profile ownenv-vsock /usr/bin/ownenv-vsock flags=(attach_disconnected) {
+  include <abstractions/base>
+  include <abstractions/python>
+  include <abstractions/nameservice-strict>
+
+  # TCP forwards (egress proxy on loopback and direct TCP host services) and
+  # non-abstract Unix stream sockets (path-gated below), with abstract and
+  # autobound Unix sockets explicitly denied. No UDP, raw, or netlink sockets.
+  network inet stream,
+  network inet6 stream,
+  unix (connect, send, receive) type=stream addr=none,
+  deny unix (bind) addr=auto,
+  deny unix (bind, listen, accept, connect, send, receive) addr=@**,
+  deny unix (connect, send, receive) peer=(addr=@**),
+
+  signal (receive) peer=unconfined,
+  signal (send, receive) peer=ownenv-vsock,
+  signal (send, receive) peer="ownenv-vsock//&unconfined",
+
+  # Python interpreter, entry script, and ownenv package; intentionally no exec rules.
+  /usr/bin/python3* mr,
+  /usr/bin/ownenv-vsock r,
+  /usr/lib/python3/dist-packages/ownenv/ r,
+  /usr/lib/python3/dist-packages/ownenv/** r,
+
+  # Block <abstractions/python>'s writable cache and user-site paths in $HOME.
+  deny owner @{HOME}/.cache/Python{,/**} rw,
+  deny owner @{HOME}/.local/lib/python*{,/**} mr,
+
+  # Per-VM hybrid-vsock sockets (CH `vsock` and `vsock_<port>` forward listeners).
+  owner /run/user/*/ownenv-ch/*/vsock rw,
+  owner /run/user/*/ownenv-ch/*/vsock_[0-9]* rw,
+
+  # Per-session expose sockets and one-shot expose secret file.
+  owner /run/user/*/ownenv/*/expose/ rw,
+  owner /run/user/*/ownenv/*/expose/*.sock rw,
+  owner /run/user/*/ownenv/*/expose.secret r,
+
+  # Shipped direct Unix-socket host service (llamadillo module).
+  /run/llamadillo/llama.sock rw,
+
+  # Custom direct `unix:/path` services or XDG_RUNTIME_DIR overrides go here.
+  include if exists <local/ownenv-vsock>
+}

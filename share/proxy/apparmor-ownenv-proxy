@@ -15,11 +15,15 @@ profile ownenv-proxy flags=(attach_disconnected) {
   network inet stream,
 
   # Master-worker socketpair IPC (stacked under NoNewPrivileges=yes) and
-  # upstream connections to this user's expose/*.sock (path-gated below).
+  # upstream connections to this user's expose/*.sock (path-gated below),
+  # served by confined ownenv-vsock (or unconfined during dev/opt-out).
   # Abstract Unix sockets (@**, including paths containing `/`) are denied on
   # both local and peer addresses without suppressing `unix (create)`.
   unix peer=(label="ownenv-proxy//&unconfined"),
   unix (connect, receive, send) type=stream addr=none peer=(label=unconfined),
+  unix (connect, receive, send) type=stream addr=none peer=(label=ownenv-vsock),
+  unix (connect, receive, send) type=stream addr=none peer=(label="ownenv-vsock//&unconfined"),
+  deny unix (bind) addr=auto,
   deny unix (bind, listen, accept, connect, send, receive) addr=@**,
   deny unix (connect, send, receive) peer=(addr=@**),
 

@@ -35,7 +35,7 @@ check-sh:
 
 # Parse shipped AppArmor profiles (syntax check, no kernel load).
 check-apparmor:
-    apparmor_parser -Q -K mitmproxy/debian/apparmor-ownenv-mitmdump share/cache/apparmor-ownenv-cache share/proxy/apparmor-ownenv-proxy cloud-hypervisor/apparmor-ownenv-cloud-hypervisor virtiofsd/apparmor-ownenv-virtiofsd
+    apparmor_parser -Q -K mitmproxy/debian/apparmor-ownenv-mitmdump share/cache/apparmor-ownenv-cache share/proxy/apparmor-ownenv-proxy cloud-hypervisor/apparmor-ownenv-cloud-hypervisor virtiofsd/apparmor-ownenv-virtiofsd share/vsock/apparmor-ownenv-vsock
 
 # --- Building ---
 

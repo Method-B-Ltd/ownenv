@@ -830,3 +830,128 @@ def test_virtiofsd_postrm_and_packaging_wiring():
             capture_output=True, text=True,
         )
         assert r.returncode == 0, r.stderr
+
+
+# -- ownenv-vsock AppArmor profile & maintainer scripts ----------------------
+
+VSOCK_DIR = DEBIAN.parent / "share" / "vsock"
+VSOCK_PROFILE = "/usr/share/ownenv/vsock/apparmor-ownenv-vsock"
+
+
+@pytest.fixture
+def vsock_aa(tmp_path):
+    return _aa_harness(tmp_path, DEBIAN, "ownenv.postinst", "ownenv-vsock")
+
+
+def test_ownenv_postinst_links_loads_and_handles_opt_outs(vsock_aa):
+    vsock_aa.parser()
+    r = vsock_aa.run()
+    assert r.returncode == 0 and r.stdout == r.stderr == ""
+    assert os.readlink(vsock_aa.link) == VSOCK_PROFILE
+    assert vsock_aa.loads() == [f"-r -W {vsock_aa.link}"]
+
+    # Container / chroot (no booted systemd): linked but never loaded into host kernel.
+    shutil.rmtree(vsock_aa.root / "run/systemd/system")
+    r = vsock_aa.run()
+    assert "linked but not loaded" in r.stdout and len(vsock_aa.loads()) == 1
+    (vsock_aa.root / "run/systemd/system").mkdir()
+    (vsock_aa.root / "run/systemd/container").write_text("lxc\n")
+    r = vsock_aa.run()
+    assert "linked but not loaded" in r.stdout and len(vsock_aa.loads()) == 1
+    (vsock_aa.root / "run/systemd/container").unlink()
+
+    # Admin disable link is respected.
+    (vsock_aa.root / "etc/apparmor.d/disable").mkdir()
+    (vsock_aa.root / "etc/apparmor.d/disable/ownenv-vsock").symlink_to(
+        "/etc/apparmor.d/ownenv-vsock"
+    )
+    r = vsock_aa.run()
+    assert "disabled by an admin" in r.stdout and len(vsock_aa.loads()) == 1
+    (vsock_aa.root / "etc/apparmor.d/disable/ownenv-vsock").unlink()
+
+    # Kernel AppArmor disabled -> one-line notice, no load.
+    (vsock_aa.root / "sys/module/apparmor/parameters/enabled").write_text("N\n")
+    r = vsock_aa.run()
+    assert r.returncode == 0 and "not enabled in this kernel" in r.stdout and len(vsock_aa.loads()) == 1
+    (vsock_aa.root / "sys/module/apparmor/parameters/enabled").write_text("Y\n")
+
+    # Parser failure warns on stderr but does not fail package install.
+    vsock_aa.parser(rc=1)
+    r = vsock_aa.run()
+    assert r.returncode == 0 and "bad rule" in r.stderr and "did not load" in r.stderr and len(vsock_aa.loads()) == 2
+
+    # Admin's own non-symlink profile file is preserved.
+    vsock_aa.parser(rc=0)
+    vsock_aa.link.unlink()
+    vsock_aa.link.write_text("profile ownenv-vsock { }\n")
+    assert vsock_aa.run().returncode == 0
+    assert not vsock_aa.link.is_symlink() and vsock_aa.link.read_text() == "profile ownenv-vsock { }\n"
+
+    # Missing apparmor package -> one-line notice, no link created.
+    shutil.rmtree(vsock_aa.root / "etc/apparmor.d")
+    r = vsock_aa.run(path_has_parser=False)
+    assert r.returncode == 0 and "apt install apparmor" in r.stdout and not vsock_aa.link.exists()
+
+
+def test_ownenv_postrm_and_packaging_wiring():
+    from ownenv.egress import _VSOCK_HARDENING
+
+    assert (
+        _script_function(DEBIAN, "ownenv.postinst", "ownenv_live_kernel")
+        == _script_function(DEBIAN, "ownenv.postrm", "ownenv_live_kernel")
+    )
+
+    postinst = (DEBIAN / "ownenv.postinst").read_text()
+    assert postinst.count("#DEBHELPER#") == 1
+    assert postinst.index("ownenv_apparmor\n") < postinst.index("\n#DEBHELPER#\n")
+
+    postrm = (DEBIAN / "ownenv.postrm").read_text()
+    remove = postrm[postrm.index('"$1" = remove'):postrm.index('"$1" = purge')]
+    assert "apparmor_parser -R" in remove and "rm -f /etc/apparmor.d/ownenv-vsock" in remove
+    assert "&& ownenv_live_kernel;" in remove
+    purge = postrm[postrm.index('"$1" = purge'):]
+    assert "rm -f /etc/apparmor.d/disable/ownenv-vsock" in purge
+
+    install = (DEBIAN / "ownenv.install").read_text()
+    assert "share/vsock usr/share/ownenv/" in install
+    stanzas = (DEBIAN / "control").read_text().split("\n\n")
+    ownenv_stanza = next(s for s in stanzas if s.startswith("Package: ownenv\n"))
+    assert "apparmor," in ownenv_stanza
+
+    for expected in (
+        "NoNewPrivileges=yes",
+        "UMask=0077",
+        "RestrictNamespaces=yes",
+        "LockPersonality=yes",
+        "RestrictRealtime=yes",
+        "MemoryDenyWriteExecute=yes",
+        "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
+        "SystemCallArchitectures=native",
+        "RestrictSUIDSGID=yes",
+        "LimitCORE=0",
+    ):
+        assert expected in _VSOCK_HARDENING
+
+    profile = (VSOCK_DIR / "apparmor-ownenv-vsock").read_text()
+    rules = "\n".join(line.split("#", 1)[0] for line in profile.splitlines())
+    assert "profile ownenv-vsock /usr/bin/ownenv-vsock" in rules
+    assert "abstractions/nameservice-strict" in rules
+    assert "abstractions/nameservice>" not in rules
+    assert "network unix" not in rules
+    assert "dgram" not in rules
+    assert "netlink" not in rules
+    assert "addr=@**," in rules
+    assert "peer=(addr=@**)," in rules
+    for line in profile.splitlines():
+        stripped = line.split("#", 1)[0].strip()
+        assert not re.search(r"\b[rmwkal]*[iIpPuUcC]+[xX]\b", stripped), (
+            f"ownenv-vsock profile must not grant exec: {line!r}"
+        )
+
+    parser = shutil.which("apparmor_parser", path=os.environ.get("PATH", "") + ":/usr/sbin:/sbin")
+    if parser:
+        r = subprocess.run(
+            [parser, "-Q", "-K", str(VSOCK_DIR / "apparmor-ownenv-vsock")],
+            capture_output=True, text=True,
+        )
+        assert r.returncode == 0, r.stderr

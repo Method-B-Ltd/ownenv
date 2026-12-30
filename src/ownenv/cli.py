@@ -491,6 +491,7 @@ def cmd_down(args: argparse.Namespace) -> int:
 def cmd_rm(args: argparse.Namespace) -> int:
     vm = backend()
     if args.project == image.BUILD_INSTANCE:
+        egress.stop_vsock("build")
         egress.stop_mitm("build")
         if vm.exists(image.BUILD_INSTANCE):
             vm.destroy(image.BUILD_INSTANCE)
@@ -501,6 +502,7 @@ def cmd_rm(args: argparse.Namespace) -> int:
         return 0
     project = _resolve(args.project)
     systemd.systemctl("stop", systemd.session_unit(project.name), check=False)
+    egress.stop_vsock(project.name)
     egress.stop_mitm(project.name)
     if vm.exists(project.name):
         vm.destroy(project.name)
@@ -541,6 +543,13 @@ def cmd_clean(_: argparse.Namespace) -> int:
             f"(remove it with: ownenv rm {image.BUILD_INSTANCE})"
         )
         vm.stop(image.BUILD_INSTANCE)
+        cleaned += 1
+    for name in egress.vsock_units():
+        if name != "build" and systemd.session_active(name):
+            continue
+        kind = "build vsock forwarder" if name == "build" else "vsock forwarder"
+        print(f"  stopping orphaned {kind} {egress.vsock_unit(name)}")
+        egress.stop_vsock(name)
         cleaned += 1
     for name in egress.mitm_units():
         if name != "build" and systemd.session_active(name):

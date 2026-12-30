@@ -1,0 +1,59 @@
+#!/bin/sh
+set -e
+
+# Whether this package's AppArmor profile belongs to this system's kernel.
+# Duplicated in postrm (kept identical by tests).
+ownenv_live_kernel() {
+    lk_root=${1:-}
+    [ -d "$lk_root/run/systemd/system" ] || return 1
+    if [ -z "$lk_root" ] && command -v systemd-detect-virt >/dev/null 2>&1 &&
+            systemd-detect-virt --quiet --chroot; then
+        return 1
+    fi
+    if [ -e "$lk_root/run/systemd/container" ]; then
+        return 1
+    fi
+    return 0
+}
+
+# Link and load the AppArmor profile by default; warn without failing install if unavailable.
+ownenv_apparmor() {
+    root=${1:-}
+    profile=/usr/share/ownenv/vsock/apparmor-ownenv-vsock
+    link=$root/etc/apparmor.d/ownenv-vsock
+    if [ -d "$root/etc/apparmor.d" ] && { [ -L "$link" ] || [ ! -e "$link" ]; }; then
+        ln -sfn "$profile" "$link"
+    fi
+    if [ "$(cat "$root/sys/module/apparmor/parameters/enabled" 2>/dev/null)" != Y ]; then
+        echo "ownenv: AppArmor is not enabled in this kernel; ownenv-vsock" \
+             "runs without its profile"
+        return 0
+    fi
+    if ! command -v apparmor_parser >/dev/null 2>&1 || { [ ! -e "$link" ] && [ ! -L "$link" ]; }; then
+        echo "ownenv: AppArmor's tools are not installed (apt install apparmor);" \
+             "ownenv-vsock runs without its profile until they are and this package is reconfigured"
+        return 0
+    fi
+    if [ -e "$root/etc/apparmor.d/disable/ownenv-vsock" ] || [ -L "$root/etc/apparmor.d/disable/ownenv-vsock" ]; then
+        echo "ownenv: the AppArmor profile is disabled by an admin" \
+             "(/etc/apparmor.d/disable/ownenv-vsock)"
+        return 0
+    fi
+    if ! ownenv_live_kernel "$root"; then
+        echo "ownenv: the AppArmor profile is linked but not loaded: this is a" \
+             "chroot, an image build or a container, whose kernel is not this system's own"
+        return 0
+    fi
+    if ! apparmor_parser -r -W "$link"; then
+        echo "ownenv: warning: the AppArmor profile did not load (above);" \
+             "ownenv-vsock runs without it until it is fixed" >&2
+    fi
+    return 0
+}
+
+if [ "$1" = configure ]; then
+    ownenv_apparmor
+fi
+
+#DEBHELPER#
+exit 0

@@ -9,6 +9,7 @@ import secrets
 import shutil
 import socket
 import subprocess
+import tempfile
 import time
 from collections import Counter
 from contextlib import contextmanager
@@ -32,6 +33,7 @@ from .config import (
     expose_socket,
     find_tool,
     resolve_project_modules,
+    runtime_dir,
 )
 
 MIN_MITMPROXY = 12
@@ -39,7 +41,27 @@ MITM_MEMORY_MAX = "1G"
 MITM_TASKS_MAX = "256"
 MITM_LIMIT_NOFILE = 131072
 MITM_STOP_TIMEOUT_S = 15
+VSOCK_MEMORY_MAX = "256M"
+VSOCK_TASKS_MAX = "64"
+VSOCK_LIMIT_NOFILE = 65536
+VSOCK_STOP_TIMEOUT_S = 10
 _MITM_ENV_KEYS = ("PATH", "HOME", "LANG", "TZ")
+
+_VSOCK_HARDENING = (
+    "NoNewPrivileges=yes",
+    f"MemoryMax={VSOCK_MEMORY_MAX}",
+    f"TasksMax={VSOCK_TASKS_MAX}",
+    f"LimitNOFILE={VSOCK_LIMIT_NOFILE}",
+    "UMask=0077",
+    "RestrictNamespaces=yes",
+    "LockPersonality=yes",
+    "RestrictRealtime=yes",
+    "MemoryDenyWriteExecute=yes",
+    "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
+    "SystemCallArchitectures=native",
+    "RestrictSUIDSGID=yes",
+    "LimitCORE=0",
+)
 
 
 def _mitm_env(extra: dict[str, str]) -> dict[str, str]:
@@ -53,10 +75,39 @@ def _mitm_env(extra: dict[str, str]) -> dict[str, str]:
 
 _MITM_UNIT_PREFIX = "ownenv-mitm-"
 _MITM_UNIT_SUFFIX = ".service"
+_VSOCK_UNIT_PREFIX = "ownenv-vsock-"
+_VSOCK_UNIT_SUFFIX = ".service"
 
 
 def mitm_unit(name: str) -> str:
     return f"{_MITM_UNIT_PREFIX}{name}{_MITM_UNIT_SUFFIX}"
+
+
+def vsock_unit(name: str) -> str:
+    return f"{_VSOCK_UNIT_PREFIX}{name}{_VSOCK_UNIT_SUFFIX}"
+
+
+def _vsock_run_cmd(name: str, argv: list[str]) -> list[str]:
+    """Build the `systemd-run --user` command launching ownenv-vsock in a hardened transient unit."""
+    env_bin = shutil.which("env") or "/usr/bin/env"
+    cmd = [
+        "systemd-run", "--user",
+        f"--unit={vsock_unit(name)}",
+        f"--description=ownenv vsock forwarder ({name})",
+        "--service-type=simple",
+        "--expand-environment=no",
+        "--quiet",
+    ]
+    for prop in _VSOCK_HARDENING:
+        cmd += ["-p", prop]
+    cmd += [
+        "-p", "KillMode=mixed",
+        "-p", f"TimeoutStopSec={VSOCK_STOP_TIMEOUT_S}",
+        "-p", "StandardOutput=journal",
+        "-p", "StandardError=journal",
+        "--", env_bin, "-i", "--", "PYTHONDONTWRITEBYTECODE=1", *argv,
+    ]
+    return cmd
 
 
 def _mitm_run_cmd(
@@ -90,8 +141,8 @@ def _mitm_run_cmd(
     ]
 
 
-class _MitmUnit:
-    """Handle for a transient `systemd --user` unit running mitmdump."""
+class _UserUnit:
+    """Handle for a hardened transient `systemd --user` service unit."""
 
     def __init__(self, unit: str) -> None:
         self.unit = unit
@@ -127,11 +178,13 @@ class _MitmUnit:
         systemd.systemctl("reset-failed", self.unit, check=False)
 
 
-def mitm_units() -> list[str]:
-    """Names of loaded non-inactive `ownenv-mitm-*.service` units (active, activating, failed, ...)."""
+_MitmUnit = _UserUnit
+
+
+def _list_units(prefix: str, suffix: str) -> list[str]:
     r = systemd.systemctl(
         "list-units", "--all", "--no-legend", "--no-pager", "--plain",
-        "--type=service", f"{_MITM_UNIT_PREFIX}*{_MITM_UNIT_SUFFIX}",
+        "--type=service", f"{prefix}*{suffix}",
         check=False,
     )
     if r.returncode != 0:
@@ -144,22 +197,36 @@ def mitm_units() -> list[str]:
         unit, _load, active = fields[0], fields[1], fields[2]
         if active == "inactive":
             continue
-        if unit.startswith(_MITM_UNIT_PREFIX) and unit.endswith(_MITM_UNIT_SUFFIX):
-            names.append(unit[len(_MITM_UNIT_PREFIX):-len(_MITM_UNIT_SUFFIX)])
+        if unit.startswith(prefix) and unit.endswith(suffix):
+            names.append(unit[len(prefix):-len(suffix)])
     return names
 
 
+def mitm_units() -> list[str]:
+    """Names of loaded non-inactive `ownenv-mitm-*.service` units (active, activating, failed, ...)."""
+    return _list_units(_MITM_UNIT_PREFIX, _MITM_UNIT_SUFFIX)
+
+
+def vsock_units() -> list[str]:
+    """Names of loaded non-inactive `ownenv-vsock-*.service` units."""
+    return _list_units(_VSOCK_UNIT_PREFIX, _VSOCK_UNIT_SUFFIX)
+
+
 def stop_mitm(name: str) -> None:
-    _MitmUnit(mitm_unit(name)).stop()
+    _UserUnit(mitm_unit(name)).stop()
+
+
+def stop_vsock(name: str) -> None:
+    _UserUnit(vsock_unit(name)).stop()
 
 
 def _start_mitm(
     name: str,
     argv: list[str],
     env: dict[str, str],
-) -> _MitmUnit:
+) -> _UserUnit:
     unit = mitm_unit(name)
-    handle = _MitmUnit(unit)
+    handle = _UserUnit(unit)
     handle.stop()
     try:
         r = subprocess.run(
@@ -416,33 +483,70 @@ def print_report(name: str) -> None:
 
 
 def _start_vsock(
+    name: str,
     argv: list[str],
-    log: Path,
     expected_sockets: list[Path],
     *,
-    env: dict[str, str] | None = None,
     timeout: float = 10,
-) -> subprocess.Popen:
+) -> _UserUnit:
+    unit = vsock_unit(name)
+    handle = _UserUnit(unit)
+    handle.stop()
     for sock in expected_sockets:
         sock.unlink(missing_ok=True)
-    log.parent.mkdir(parents=True, exist_ok=True)
-    handle = log.open("w")
-    proc = subprocess.Popen(argv, stdout=handle, stderr=subprocess.STDOUT, env=env)
+    try:
+        r = subprocess.run(
+            _vsock_run_cmd(name, argv),
+            text=True, capture_output=True, timeout=systemd.SYSTEMCTL_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired:
+        handle.stop()
+        raise RuntimeError(f"timed out starting {unit}") from None
+    except BaseException:
+        handle.stop()
+        raise
+    if r.returncode != 0:
+        handle.stop()
+        raise RuntimeError(f"could not start {unit}: {r.stderr.strip() or r.stdout.strip()}")
+
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            handle.close()
-            detail = log.read_text().strip() or f"exited {proc.returncode} with no output"
+        if (rc := handle.poll()) is not None:
+            jlog = ""
+            try:
+                jlog = subprocess.run(
+                    ["journalctl", "--user", "-u", unit, "--no-pager", "-n", "15", "-o", "cat"],
+                    text=True, capture_output=True, timeout=5,
+                ).stdout.strip()
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            finally:
+                handle.stop()
+            detail = jlog or f"exited {rc} with no output"
             raise RuntimeError(
-                f"ownenv-vsock failed to start:\n  {detail}\n"
-                f"  Check for stale listeners with `pgrep -af ownenv-vsock`."
+                f"ownenv-vsock failed to start (see `journalctl --user -u {unit}`):\n  {detail}"
             )
         if all(sock.exists() for sock in expected_sockets):
-            return proc
+            return handle
         time.sleep(0.05)
-    systemd.stop_all([proc])
-    handle.close()
+    handle.stop()
     raise RuntimeError(f"ownenv-vsock did not bind all sockets within {timeout:.0f}s")
+
+
+def _write_secret_file(path: Path, text: str) -> None:
+    """Atomically write a mode-0600 secret file without following symlinks."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.parent.chmod(0o700)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    tmp = Path(tmp_name)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(text.encode("ascii"))
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _stage_addon(src: Path, dest: Path) -> Path:
@@ -454,8 +558,8 @@ def _stage_addon(src: Path, dest: Path) -> Path:
 
 @dataclass
 class Egress:
-    mitm: _MitmUnit
-    listener: subprocess.Popen
+    mitm: _UserUnit
+    listener: _UserUnit
     port: int
     log: Path
     services: list[str] = field(default_factory=list)
@@ -552,8 +656,9 @@ def egress(
     ] if outer else []
 
     unit_hint = f"journalctl --user -u {mitm_unit(name)}"
-    mitm: _MitmUnit | None = None
-    listener: subprocess.Popen | None = None
+    mitm: _UserUnit | None = None
+    listener: _UserUnit | None = None
+    secret_file: Path | None = None
     exposed_ports = list(expose or [])
     try:
         mitm = _start_mitm(
@@ -627,21 +732,21 @@ def egress(
             expected.append(Path(f"{vsock_socket}_{port}"))
             active_services.append(svc.name)
 
-        vsock_env = dict(os.environ)
         if exposed_ports:
-            vsock_env["OWNENV_EXPOSE_SECRET"] = expose_secret or ""
-            vsock_argv += ["--expose-vsock-port", str(GUEST_EXPOSE_VSOCK_PORT)]
+            secret_file = runtime_dir(name) / "expose.secret"
+            _write_secret_file(secret_file, expose_secret or "")
+            vsock_argv += [
+                "--expose-secret-file", str(secret_file),
+                "--expose-vsock-port", str(GUEST_EXPOSE_VSOCK_PORT),
+            ]
             for port in exposed_ports:
                 sock = expose_socket(name, port)
                 vsock_argv += ["--expose", f"{sock}:{port}"]
                 expected.append(sock)
 
-        listener = _start_vsock(
-            vsock_argv,
-            LOG_DIR / f"{name}.listener.log",
-            expected,
-            env=vsock_env,
-        )
+        listener = _start_vsock(name, vsock_argv, expected)
+        if secret_file is not None:
+            secret_file.unlink(missing_ok=True)
 
         yield Egress(
             mitm=mitm,
@@ -654,8 +759,10 @@ def egress(
     finally:
         # Stop vsock before mitmdump so the guest doesn't see half-torn-down proxy errors,
         # and remove staged addon files only after mitmdump exits.
+        if secret_file is not None:
+            secret_file.unlink(missing_ok=True)
         if listener is not None:
-            systemd.stop_all([listener])
+            listener.stop()
         if mitm is not None:
             mitm.stop()
         for a in addons:

@@ -13,13 +13,16 @@ Installs the checkout's `ownenv-proxy@.service`, `ownenv-proxy-guard.service`,
 
 from __future__ import annotations
 
+import secrets
 import shlex
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
 
-from ownenv import config, modules
+from ownenv import config, modules, vsock
+from ownenv.egress import _VSOCK_HARDENING
 from ownenv.vmm import VmSpec
 from vm_helpers import find_built_image, guest_egress, running_vm, setpriv_prefix, sh
 
@@ -304,3 +307,115 @@ def test_proxy_refuses_cross_user_and_unclaimed_host(proxy_guest: _ProxyGuest) -
         check=False,
     )
     assert unclaimed.returncode != 0, "unclaimed SNI hostname was unexpectedly served"
+
+
+def test_proxy_connects_to_confined_ownenv_vsock(proxy_guest: _ProxyGuest) -> None:
+    """Verify confined ownenv-proxy (nginx) can proxy HTTPS to confined ownenv-vsock."""
+    vm, vm_name = proxy_guest.vm, proxy_guest.vm_name
+    uid = config.GUEST_UID
+    vsock_profile = config.SHARE / "vsock" / "apparmor-ownenv-vsock"
+    assert vsock_profile.is_file()
+
+    # Install ownenv-vsock and its AppArmor profile at their packaged paths.
+    vm.push(vm_name, b"", "/usr/lib/python3/dist-packages/ownenv/__init__.py", mode="0644")
+    vm.push(vm_name, Path(vsock.__file__).read_bytes(), "/usr/lib/python3/dist-packages/ownenv/vsock.py", mode="0644")
+    vm.push(
+        vm_name,
+        b"#!/usr/bin/python3\nimport sys\nfrom ownenv.vsock import main\nsys.exit(main())\n",
+        "/usr/bin/ownenv-vsock",
+        mode="0755",
+    )
+    vm.push(vm_name, vsock_profile.read_bytes(), "/etc/apparmor.d/ownenv-vsock", mode="0644")
+    sh(vm, vm_name, "apparmor_parser -r -W /etc/apparmor.d/ownenv-vsock")
+
+    # Replace the unconfined dummy backend with a simulated CH vsock server + confined ownenv-vsock.
+    ch_rundir = f"/run/user/{uid}/ownenv-ch/demo"
+    ch_vsock = f"{ch_rundir}/vsock"
+    secret_file = f"/run/user/{uid}/ownenv/demo/expose.secret"
+    secret_hex = secrets.token_hex(16)
+    ch_server = f"""\
+import os, socket, struct
+sock = {ch_vsock!r}
+want = bytes.fromhex({secret_hex!r})
+os.makedirs(os.path.dirname(sock), mode=0o700, exist_ok=True)
+if os.path.exists(sock):
+    os.unlink(sock)
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(sock)
+s.listen(8)
+while True:
+    c, _ = s.accept()
+    buf = b""
+    while b"\\n" not in buf:
+        buf += c.recv(256)
+    c.sendall(b"OK 7000\\n")
+    hdr = b""
+    while len(hdr) < 18:
+        hdr += c.recv(18 - len(hdr))
+    assert hdr[:16] == want
+    req = b""
+    while b"\\r\\n\\r\\n" not in req:
+        req += c.recv(4096)
+    body = b"vsock-confined-ok\\n"
+    c.sendall(
+        f"HTTP/1.1 200 OK\\r\\nContent-Length: {{len(body)}}\\r\\nConnection: close\\r\\n\\r\\n".encode() + body
+    )
+    c.close()
+"""
+    sh(
+        vm, vm_name,
+        f"systemctl stop {BACKEND_UNIT} && rm -f {BACKEND_SOCK}\n"
+        f"loginctl enable-linger {config.GUEST_USER}\n"
+        f"systemctl start user@{uid}.service\n"
+        f"install -d -o {uid} -g {uid} -m 0700 {ch_rundir} /run/user/{uid}/ownenv/demo\n"
+        f"printf '%s\\n' {shlex.quote(secret_hex)} > {secret_file}\n"
+        f"chmod 0600 {secret_file} && chown {uid}:{uid} {secret_file}",
+    )
+    user_env = f"XDG_RUNTIME_DIR=/run/user/{uid} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus"
+    sh(
+        vm, vm_name,
+        f"{setpriv_prefix()} env {user_env} systemd-run --user --unit=ch-vsock-sim "
+        f"--service-type=simple -- python3 -c {shlex.quote(ch_server)}",
+    )
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and sh(vm, vm_name, f"[ -S {ch_vsock} ]", check=False).returncode != 0:
+        time.sleep(0.1)
+    assert sh(vm, vm_name, f"[ -S {ch_vsock} ]", check=False).returncode == 0
+
+    prop_flags = " ".join(f"-p {shlex.quote(p)}" for p in _VSOCK_HARDENING)
+    sh(
+        vm, vm_name,
+        f"{setpriv_prefix()} env {user_env} systemd-run --user --unit=proxy-vsock "
+        f"--service-type=simple --expand-environment=no {prop_flags} -- "
+        f"/usr/bin/env -i -- PYTHONDONTWRITEBYTECODE=1 /usr/bin/ownenv-vsock "
+        f"--vsock-socket {ch_vsock} --expose-secret-file {secret_file} "
+        f"--expose-vsock-port 7000 --expose {BACKEND_SOCK}:8000",
+    )
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline and sh(vm, vm_name, f"[ -S {BACKEND_SOCK} ]", check=False).returncode != 0:
+        time.sleep(0.1)
+    assert sh(vm, vm_name, f"[ -S {BACKEND_SOCK} ]", check=False).returncode == 0
+
+    vpid = sh(
+        vm, vm_name,
+        f"{setpriv_prefix()} env {user_env} systemctl --user show -p MainPID --value proxy-vsock",
+    ).stdout.strip()
+    vlabel = sh(vm, vm_name, f"cat /proc/{vpid}/attr/current").stdout.strip()
+    assert vlabel in ("ownenv-vsock (enforce)", "ownenv-vsock//&unconfined (enforce)"), vlabel
+
+    # End-to-end HTTPS: confined ownenv-proxy -> confined ownenv-vsock -> simulated CH vsock.
+    body = sh(
+        vm, vm_name,
+        f"{setpriv_prefix()} curl -fsS --noproxy '*' --cacert {CERT_COPY} "
+        f"--resolve {HOST}:443:127.1.0.1 https://{HOST}/",
+    ).stdout.strip()
+    assert body == "vsock-confined-ok", f"unexpected response through confined proxy+vsock: {body!r}"
+
+    assert not _proxy_apparmor_denials(vm, vm_name)
+    vsock_denials = sh(
+        vm, vm_name,
+        "dmesg 2>/dev/null | grep -E 'apparmor=\"DENIED\".*profile=\"ownenv-vsock' || true",
+        check=False,
+    ).stdout.strip()
+    assert not vsock_denials, f"unexpected ownenv-vsock AppArmor denials:\n{vsock_denials}"
+    sh(vm, vm_name, f"{setpriv_prefix()} env {user_env} systemctl --user stop proxy-vsock ch-vsock-sim")

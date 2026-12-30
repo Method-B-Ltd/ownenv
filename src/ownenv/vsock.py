@@ -222,7 +222,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--expose", action="append", default=[],
-        help="UNIX_PATH:GUEST_PORT (repeatable; reads OWNENV_EXPOSE_SECRET from env)",
+        help="UNIX_PATH:GUEST_PORT (repeatable; reads secret from --expose-secret-file or OWNENV_EXPOSE_SECRET)",
+    )
+    parser.add_argument(
+        "--expose-secret-file",
+        help="path to a file holding the session's 16-byte hex expose secret",
     )
     parser.add_argument("--expose-vsock-port", type=int, default=7000)
 
@@ -240,12 +244,21 @@ def main(argv: list[str] | None = None) -> int:
 
     secret = b""
     if exposes:
+        raw_secret = ""
+        if args.expose_secret_file is not None:
+            try:
+                with open(args.expose_secret_file, encoding="utf-8") as fh:
+                    raw_secret = fh.read().strip()
+            except OSError as exc:
+                parser.error(f"could not read --expose-secret-file {args.expose_secret_file!r}: {exc}")
+        else:
+            raw_secret = os.environ.get("OWNENV_EXPOSE_SECRET", "").strip()
         try:
-            secret = bytes.fromhex(os.environ.get("OWNENV_EXPOSE_SECRET", ""))
+            secret = bytes.fromhex(raw_secret)
         except ValueError:
             secret = b""
         if len(secret) != EXPOSE_SECRET_LEN:
-            parser.error("OWNENV_EXPOSE_SECRET must hold the session's 16-byte expose secret")
+            parser.error("expose secret must hold the session's 16-byte hex secret")
 
     try:
         asyncio.run(serve(

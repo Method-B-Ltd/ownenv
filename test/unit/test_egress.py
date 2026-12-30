@@ -165,6 +165,201 @@ def test_mitm_run_cmd_hardens_transient_unit_and_clears_env():
     assert cmd[-3:] == ["/usr/lib/ownenv/mitmdump", "--set", "http3=false"]
 
 
+def test_vsock_run_cmd_hardens_transient_unit_and_clears_env():
+    cmd = egress._vsock_run_cmd(
+        "demo",
+        ["/usr/bin/ownenv-vsock", "--vsock-socket", "/run/user/1000/ownenv-ch/demo/vsock"],
+    )
+    assert cmd[:2] == ["systemd-run", "--user"]
+    assert "--unit=ownenv-vsock-demo.service" in cmd
+    assert "--expand-environment=no" in cmd
+    for prop in egress._VSOCK_HARDENING:
+        assert prop in cmd, f"missing systemd property {prop}"
+    assert "StandardOutput=journal" in cmd and "StandardError=journal" in cmd
+    sep = cmd.index("--")
+    assert cmd[sep + 1].endswith("/env") and cmd[sep + 2:sep + 4] == ["-i", "--"]
+    assert cmd[sep + 4] == "PYTHONDONTWRITEBYTECODE=1"
+    assert cmd[sep + 5:] == [
+        "/usr/bin/ownenv-vsock", "--vsock-socket", "/run/user/1000/ownenv-ch/demo/vsock",
+    ]
+
+
+def test_start_vsock_fails_fast_and_stops_unit_on_early_exit(monkeypatch, tmp_path):
+    calls: list[tuple[str, ...]] = []
+
+    def fake_systemctl(*args, **kw):
+        calls.append(args)
+        if args[0] == "show":
+            return subprocess.CompletedProcess(
+                args, 0,
+                stdout="ActiveState=failed\nExecMainCode=1\nExecMainStatus=2\nResult=exit-code\n",
+                stderr="",
+            )
+        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(systemd, "systemctl", fake_systemctl)
+    monkeypatch.setattr(
+        egress.subprocess, "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="permission denied\n" if cmd[0] == "journalctl" else "", stderr=""),
+    )
+    with pytest.raises(RuntimeError, match=r"(?s)ownenv-vsock failed to start.*permission denied"):
+        egress._start_vsock("demo", ["/usr/bin/ownenv-vsock"], [tmp_path / "missing.sock"])
+    assert ("stop", "ownenv-vsock-demo.service") in calls
+
+
+def test_vsock_cli_reads_expose_secret_file(monkeypatch, tmp_path):
+    from ownenv import vsock
+
+    seen: dict[str, object] = {}
+
+    async def fake_serve(vsock_socket, forwards, exposes=(), *, expose_vsock_port=7000, expose_secret=b""):
+        seen["secret"] = expose_secret
+        seen["exposes"] = exposes
+
+    monkeypatch.setattr(vsock, "serve", fake_serve)
+    secret_hex = "0123456789abcdef" * 2
+    sf = tmp_path / "expose.secret"
+    sf.write_text(secret_hex + "\n")
+
+    rc = vsock.main([
+        "--vsock-socket", str(tmp_path / "vsock"),
+        "--expose", f"{tmp_path / '8000.sock'}:8000",
+        "--expose-secret-file", str(sf),
+    ])
+    assert rc == 0
+    assert seen["secret"] == bytes.fromhex(secret_hex)
+
+    # Missing, empty, or malformed secret file is rejected cleanly.
+    for bad in (str(tmp_path / "nope"), ""):
+        with pytest.raises(SystemExit) as exc:
+            vsock.main([
+                "--vsock-socket", str(tmp_path / "vsock"),
+                "--expose", f"{tmp_path / '8000.sock'}:8000",
+                "--expose-secret-file", bad,
+            ])
+        assert exc.value.code == 2
+
+    sf.write_text("not-valid-hex\n")
+    with pytest.raises(SystemExit) as exc:
+        vsock.main([
+            "--vsock-socket", str(tmp_path / "vsock"),
+            "--expose", f"{tmp_path / '8000.sock'}:8000",
+            "--expose-secret-file", str(sf),
+        ])
+    assert exc.value.code == 2
+
+    # Backwards-compatible OWNENV_EXPOSE_SECRET env var fallback still works.
+    monkeypatch.setenv("OWNENV_EXPOSE_SECRET", secret_hex)
+    seen.clear()
+    assert vsock.main([
+        "--vsock-socket", str(tmp_path / "vsock"),
+        "--expose", f"{tmp_path / '8000.sock'}:8000",
+    ]) == 0
+    assert seen["secret"] == bytes.fromhex(secret_hex)
+
+
+def test_start_vsock_handles_launch_error_and_socket_timeout(monkeypatch, tmp_path):
+    calls: list[tuple[str, ...]] = []
+
+    def fake_systemctl(*args, **kw):
+        calls.append(args)
+        if args[0] == "show":
+            return subprocess.CompletedProcess(args, 0, stdout="ActiveState=active\n", stderr="")
+        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(systemd, "systemctl", fake_systemctl)
+
+    # Non-zero systemd-run exit stops the unit and raises.
+    monkeypatch.setattr(
+        egress.subprocess, "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, stdout="", stderr="unit failed"),
+    )
+    with pytest.raises(RuntimeError, match="could not start ownenv-vsock-demo.service: unit failed"):
+        egress._start_vsock("demo", ["/usr/bin/ownenv-vsock"], [tmp_path / "a.sock"])
+    assert ("stop", "ownenv-vsock-demo.service") in calls
+
+    # Socket never appears within timeout -> stops unit and raises.
+    calls.clear()
+    monkeypatch.setattr(
+        egress.subprocess, "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
+    )
+    with pytest.raises(RuntimeError, match="did not bind all sockets"):
+        egress._start_vsock("demo", ["/usr/bin/ownenv-vsock"], [tmp_path / "never.sock"], timeout=0.05)
+    assert ("stop", "ownenv-vsock-demo.service") in calls
+
+
+def test_egress_expose_secret_file_mode_and_cleanup(monkeypatch, tmp_path):
+    import socket as sock_mod
+
+    ca_dir = config.DATA_DIR / "ca"
+    ca_dir.mkdir(parents=True, exist_ok=True)
+    (ca_dir / "mitmproxy-ca.pem").write_text("dummy")
+    (ca_dir / "mitmproxy-dhparam.pem").write_text("dummy")
+
+    srv = sock_mod.socket(sock_mod.AF_INET, sock_mod.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    port = srv.getsockname()[1]
+
+    class _FakeUnit:
+        def __init__(self): self.stopped = False
+        def poll(self): return None
+        def stop(self): self.stopped = True
+
+    monkeypatch.setattr(egress, "_free_loopback_port", lambda: port)
+    monkeypatch.setattr(egress, "_tool", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(egress, "_loopback_listener_uid", lambda p: config.os.getuid())
+    monkeypatch.setattr(cache, "session_env", lambda: {"OWNENV_CACHE": "127.0.0.1:3129"})
+
+    def fake_start_mitm(name, argv, env):
+        egress.decision_log(name).write_text(f"t LOAD {env['OWNENV_LAUNCH']} mitmproxy 12.3.1\n")
+        return _FakeUnit()
+
+    monkeypatch.setattr(egress, "_start_mitm", fake_start_mitm)
+
+    seen: dict[str, object] = {}
+    secret_hex = "ab" * 16
+
+    def fake_start_vsock(name, argv, expected, **_):
+        sf = Path(argv[argv.index("--expose-secret-file") + 1])
+        seen["secret_file"] = sf
+        seen["mode"] = stat.S_IMODE(sf.stat().st_mode)
+        seen["content"] = sf.read_text()
+        seen["argv"] = list(argv)
+        return _FakeUnit()
+
+    monkeypatch.setattr(egress, "_start_vsock", fake_start_vsock)
+    try:
+        with egress.egress(
+            name="demo", vsock_port=1100001, vsock_socket=str(tmp_path / "vsock"),
+            services=[], expose=[8000], expose_secret=secret_hex, settings=config.Settings(),
+        ):
+            # Secret file is unlinked immediately after startup, not left on tmpfs.
+            assert not seen["secret_file"].exists()
+        assert seen["mode"] == 0o600
+        assert seen["content"] == secret_hex
+        assert secret_hex not in " ".join(seen["argv"])
+
+        # Secret file is also unlinked in finally: if _start_vsock raises.
+        def failing_start_vsock(name, argv, expected, **_):
+            sf = Path(argv[argv.index("--expose-secret-file") + 1])
+            seen["failed_sf"] = sf
+            assert sf.exists()
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(egress, "_start_vsock", failing_start_vsock)
+        with pytest.raises(RuntimeError, match="boom"):
+            with egress.egress(
+                name="demo", vsock_port=1100001, vsock_socket=str(tmp_path / "vsock"),
+                services=[], expose=[8000], expose_secret=secret_hex, settings=config.Settings(),
+            ):
+                pass
+        assert not seen["failed_sf"].exists()
+    finally:
+        srv.close()
+
+
 def test_egress_passes_http3_false_and_rawtcp_false(monkeypatch):
     seen = {}
 
@@ -374,11 +569,22 @@ def test_mitm_units_lists_non_inactive_units(monkeypatch):
     )
     assert egress.mitm_units() == ["demo", "build", "gone"]
 
+    vsock_sample = (
+        "ownenv-vsock-demo.service   loaded active   running ownenv vsock forwarder (demo)\n"
+        "ownenv-vsock-dead.service   loaded inactive dead    ownenv vsock forwarder (dead)\n"
+    )
+    monkeypatch.setattr(
+        systemd, "systemctl",
+        lambda *a, **kw: subprocess.CompletedProcess(a, 0, stdout=vsock_sample, stderr=""),
+    )
+    assert egress.vsock_units() == ["demo"]
+
     monkeypatch.setattr(
         systemd, "systemctl",
         lambda *a, **kw: subprocess.CompletedProcess(a, 1, stdout="", stderr="bus error"),
     )
     assert egress.mitm_units() == []
+    assert egress.vsock_units() == []
 
 
 def test_cmd_clean_stops_orphaned_mitm_units_including_deleted_and_build(roots, capsys, monkeypatch):
@@ -388,6 +594,7 @@ def test_cmd_clean_stops_orphaned_mitm_units_including_deleted_and_build(roots, 
 
     stopped_vms: list[str] = []
     stopped_mitms: list[str] = []
+    stopped_vsocks: list[str] = []
 
     class _Vm:
         def state(self, name):
@@ -398,14 +605,17 @@ def test_cmd_clean_stops_orphaned_mitm_units_including_deleted_and_build(roots, 
 
     monkeypatch.setattr(cli, "backend", lambda: _Vm())
     monkeypatch.setattr(systemd, "session_active", lambda name: name == "live")
+    monkeypatch.setattr(egress, "vsock_units", lambda: ["live", "orphan", "build"])
+    monkeypatch.setattr(egress, "stop_vsock", lambda name: stopped_vsocks.append(name))
     monkeypatch.setattr(egress, "mitm_units", lambda: ["live", "orphan", "deleted-proj", "build"])
     monkeypatch.setattr(egress, "stop_mitm", lambda name: stopped_mitms.append(name))
 
     assert cli.cmd_clean(None) == 0
     assert stopped_vms == ["orphan"]
+    assert stopped_vsocks == ["orphan", "build"]
     assert stopped_mitms == ["orphan", "deleted-proj", "build"]
     out = capsys.readouterr().out
-    assert "cleaned 4 orphan(s)" in out
+    assert "cleaned 6 orphan(s)" in out
 
 
 def test_cmd_rm_stops_mitm_for_build_and_regular_project(roots, monkeypatch):
@@ -425,15 +635,17 @@ def test_cmd_rm_stops_mitm_for_build_and_regular_project(roots, monkeypatch):
         lambda *args, **kw: (events.append(("systemctl", " ".join(args))),
                              subprocess.CompletedProcess(args, 0, stdout="", stderr=""))[1],
     )
+    monkeypatch.setattr(egress, "stop_vsock", lambda name: events.append(("stop_vsock", name)))
     monkeypatch.setattr(egress, "stop_mitm", lambda name: events.append(("stop_mitm", name)))
 
     assert cli.cmd_rm(types.SimpleNamespace(project=image.BUILD_INSTANCE)) == 0
-    assert events == [("stop_mitm", "build"), ("destroy", image.BUILD_INSTANCE)]
+    assert events == [("stop_vsock", "build"), ("stop_mitm", "build"), ("destroy", image.BUILD_INSTANCE)]
 
     events.clear()
     assert cli.cmd_rm(types.SimpleNamespace(project="demo")) == 0
     assert events == [
         ("systemctl", "stop ownenv@demo.service"),
+        ("stop_vsock", "demo"),
         ("stop_mitm", "demo"),
         ("destroy", "demo"),
     ]
@@ -448,9 +660,10 @@ def test_session_teardown_stops_mitm_even_if_vm_stop_fails(monkeypatch):
             raise RuntimeError("vm stop boom")
 
     monkeypatch.setattr(session, "backend", lambda: _Vm())
+    monkeypatch.setattr(session, "stop_vsock", lambda name: events.append(f"stop_vsock:{name}"))
     monkeypatch.setattr(session, "stop_mitm", lambda name: events.append(f"stop_mitm:{name}"))
     monkeypatch.setattr(session, "_release_hostnames", lambda name: events.append(f"release:{name}"))
 
     with pytest.raises(RuntimeError, match="vm stop boom"):
         session.teardown("demo")
-    assert events == ["vm.stop:demo", "stop_mitm:demo", "release:demo"]
+    assert events == ["vm.stop:demo", "stop_vsock:demo", "stop_mitm:demo", "release:demo"]
