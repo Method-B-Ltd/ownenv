@@ -386,3 +386,33 @@ def test_cloudhv_firmware_pairs_with_packaged_ch(monkeypatch, tmp_path):
     local_ch.parent.mkdir(parents=True)
     local_ch.write_bytes(b"")
     assert ch_mod.cloudhv_firmware() == str(checkout_fw)
+
+
+def test_ch_argv_enables_landlock_with_resolved_backing_file_rule(monkeypatch, tmp_path):
+    from ownenv import landlock
+    from ownenv.vmm import ch as ch_mod
+
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    real_base = tmp_path / "real-base.qcow2"
+    _tiny_qcow2(real_base)
+    link_base = tmp_path / "link-base.qcow2"
+    link_base.symlink_to(real_base)
+
+    ch = ch_mod.CloudHypervisor()
+    monkeypatch.setattr(ch, "ch_binary", lambda: "/usr/lib/ownenv/cloud-hypervisor")
+    monkeypatch.setattr(ch, "firmware", lambda: "/usr/lib/ownenv/CLOUDHV.fd")
+
+    spec = VmSpec(name="chtest", base_image=link_base)
+    ch.create(spec)
+
+    monkeypatch.setattr(landlock, "abi_version", lambda: 6)
+    argv = ch._ch_argv(spec)
+    assert "--landlock" in argv
+    assert argv[argv.index("--landlock-rules") + 1] == f"path={real_base.resolve()},access=r"
+
+    # Kernels without Landlock omit both flags cleanly.
+    monkeypatch.setattr(landlock, "abi_version", lambda: None)
+    argv_no_ll = ch._ch_argv(spec)
+    assert "--landlock" not in argv_no_ll
+    assert "--landlock-rules" not in argv_no_ll

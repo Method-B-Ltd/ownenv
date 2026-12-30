@@ -4,16 +4,18 @@ Installs `apparmor-ownenv-cloud-hypervisor` alongside the real
 `cloud-hypervisor`, `CLOUDHV.fd`, and `virtiofsd` binaries inside a disposable
 nested-KVM Ubuntu 26.04 VM and verifies:
   - `cloud-hypervisor` launched via `systemd-run --user` with `_CH_HARDENING`,
-    `--expand-environment=no`, and `env -i --` runs under
+    `--expand-environment=no`, `env -i --`, and `--landlock` (with read-only
+    `--landlock-rules` for the qcow2 backing file) runs under
     `ownenv-cloud-hypervisor (enforce)` with an empty environment.
   - KVM boot of `CLOUDHV.fd` with backing qcow2 base + writable overlay + RO
     seed disk + `virtiofsd` (`shared=on`) + hybrid `vsock` + `api.sock` +
     `serial.log` succeeds with zero AppArmor denials.
   - REST API (`vmm.ping`, `vm.info`, balloon `vm.resize`, `vm.balloon-stats`,
     `vm.power-button`) and `vsock` connect work cleanly.
-  - Negative confinement checks confirm that opening a forbidden host file,
-    attaching the read-only base image writable, connecting to an outside Unix
-    socket, and opening a TCP socket are all blocked.
+  - Negative confinement checks confirm that Landlock isolates sibling VMs'
+    `overlay.qcow2` (permitted by AppArmor's wildcard rule) and blocks
+    forbidden host files / writable base-image attaches, while AppArmor blocks
+    and audits outside Unix sockets and IPv4 TCP is refused.
 """
 
 from __future__ import annotations
@@ -72,7 +74,7 @@ def _api_call(vm, vm_name: str, api_sock: str, method: str, endpoint: str, body:
     return int(code) if code.isdigit() else 0, text
 
 
-def test_cloud_hypervisor_runs_confined_under_apparmor() -> None:
+def test_cloud_hypervisor_runs_confined_under_apparmor_and_landlock() -> None:
     if why := access.nested_kvm_problem():
         pytest.skip(f"nested KVM unavailable: {why}")
     try:
@@ -111,6 +113,7 @@ def test_cloud_hypervisor_runs_confined_under_apparmor() -> None:
         uid = config.GUEST_UID
         guest_base = f"{home}/.local/share/ownenv/ch/base/demo/base.qcow2"
         guest_overlay = f"{home}/.local/share/ownenv/ch/state/{INNER_NAME}/overlay.qcow2"
+        guest_sibling_overlay = f"{home}/.local/share/ownenv/ch/state/sibling/overlay.qcow2"
         guest_seed = f"/run/user/{uid}/ownenv/build-seed.img"
         guest_rundir = f"/run/user/{uid}/ownenv-ch/{INNER_NAME}"
         guest_secret = f"{home}/forbidden-secret.img"
@@ -152,13 +155,18 @@ def test_cloud_hypervisor_runs_confined_under_apparmor() -> None:
                 f"install -d -o {uid} -g {uid} -m 0700 "
                 f"{home}/.local/share/ownenv/ch/base/demo "
                 f"{home}/.local/share/ownenv/ch/state/{INNER_NAME} "
+                f"{home}/.local/share/ownenv/ch/state/sibling "
                 f"/run/user/{uid}/ownenv {guest_rundir} /tmp/inner-ws",
             )
             vm.push(VM_NAME, host_base.read_bytes(), guest_base, mode="0644")
             vm.push(VM_NAME, host_overlay.read_bytes(), guest_overlay, mode="0644")
+            vm.push(VM_NAME, host_base.read_bytes(), guest_sibling_overlay, mode="0644")
             vm.push(VM_NAME, b"\0" * (1 << 20), guest_seed, mode="0644")
             vm.push(VM_NAME, b"\0" * (1 << 20), guest_secret, mode="0600")
-            sh(vm, VM_NAME, f"chown {uid}:{uid} {guest_base} {guest_overlay} {guest_seed} {guest_secret}")
+            sh(
+                vm, VM_NAME,
+                f"chown {uid}:{uid} {guest_base} {guest_overlay} {guest_sibling_overlay} {guest_seed} {guest_secret}",
+            )
 
             # Start confined virtiofsd (`--sandbox namespace`) for the inner VM as `user`.
             user_env = f"XDG_RUNTIME_DIR=/run/user/{uid} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus"
@@ -211,7 +219,8 @@ def test_cloud_hypervisor_runs_confined_under_apparmor() -> None:
                 f"--vsock cid=3,socket={vsock_sock} "
                 f"--serial file={serial_log} --console off "
                 f"--api-socket path={api_sock} "
-                f"--fs tag=ws-test,socket={fs_sock}",
+                f"--fs tag=ws-test,socket={fs_sock} "
+                f"--landlock --landlock-rules path={guest_base},access=r",
             )
 
             deadline = time.monotonic() + 15.0
@@ -280,19 +289,34 @@ def test_cloud_hypervisor_runs_confined_under_apparmor() -> None:
             assert not vfsd_denials, f"unexpected virtiofsd AppArmor denials:\n{vfsd_denials}"
 
             # Negative confinement checks:
+            # 0. Per-VM Landlock isolation: attaching a sibling VM's overlay.qcow2
+            #    (allowed by AppArmor's wildcard `state/*/overlay.qcow2 rwk`) must
+            #    still be denied by Landlock with EACCES.
+            code, body = _api_call(
+                vm, VM_NAME, api_sock, "PUT", "vm.add-disk",
+                {"path": guest_sibling_overlay, "readonly": True, "image_type": "Qcow2"},
+            )
+            assert code == 500 and "Permission denied" in body, (
+                f"expected Landlock to block sibling VM overlay attach, got {code}: {body}"
+            )
+
             # 1. Opening a forbidden file owned by the same user in $HOME must be denied.
             code, body = _api_call(
                 vm, VM_NAME, api_sock, "PUT", "vm.add-disk",
                 {"path": guest_secret, "readonly": True, "image_type": "Raw"},
             )
-            assert code == 500, f"expected forbidden host file attach to fail with 500, got {code}: {body}"
+            assert code == 500 and "Permission denied" in body, (
+                f"expected forbidden host file attach to fail with 500, got {code}: {body}"
+            )
 
             # 2. Opening the read-only base image writable must be denied.
             code, body = _api_call(
                 vm, VM_NAME, api_sock, "PUT", "vm.add-disk",
                 {"path": guest_base, "readonly": False, "image_type": "Qcow2"},
             )
-            assert code == 500, f"expected writable attach of base.qcow2 to fail with 500, got {code}: {body}"
+            assert code == 500 and "Permission denied" in body, (
+                f"expected writable attach of base.qcow2 to fail with 500, got {code}: {body}"
+            )
 
             # 3. Connecting to an outside Unix socket (/tmp) via vm.add-fs must be denied.
             outside_sock = "/tmp/forbidden-vfsd.sock"
@@ -346,11 +370,15 @@ def test_cloud_hypervisor_runs_confined_under_apparmor() -> None:
                 f"expected TCP socket creation to be blocked in new journal lines:\n{new_jlog}"
             )
 
-            # Confirm AppArmor actively logged denials for the forbidden paths.
+            # Confirm AppArmor actively logged the denial for outside_sock
+            # (pathname Unix connect is outside Landlock ABI <= 8, so AppArmor
+            # catches it), while sibling/overlay.qcow2 produced no AppArmor
+            # denial because Landlock blocked it before AppArmor's file_open hook.
             neg_denials = _ch_apparmor_denials(vm, VM_NAME)
-            assert guest_secret in neg_denials, f"expected AppArmor denial for {guest_secret}:\n{neg_denials}"
-            assert guest_base in neg_denials, f"expected AppArmor denial for {guest_base}:\n{neg_denials}"
             assert outside_sock in neg_denials, f"expected AppArmor denial for {outside_sock}:\n{neg_denials}"
+            assert guest_sibling_overlay not in neg_denials, (
+                f"expected Landlock (not AppArmor) to deny {guest_sibling_overlay}:\n{neg_denials}"
+            )
 
             # Exercise ACPI power-button endpoint and clean shutdown.
             code, _ = _api_call(vm, VM_NAME, api_sock, "PUT", "vm.power-button")

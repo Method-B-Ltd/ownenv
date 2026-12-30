@@ -34,7 +34,7 @@ import tty
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from .. import access, systemd
+from .. import access, landlock, systemd
 from ..config import LIBDIR, built_binary
 from . import ABSENT, RUNNING, STOPPED, Result, VmmError, VmSpec, WorkspaceMount, chagent
 
@@ -720,6 +720,14 @@ class CloudHypervisor:
             argv += ["--disk", f"path={Path(spec.seed_disk).resolve()},readonly=on,image_type=raw"]
         for fs in self._fs_mounts(spec):
             argv += ["--fs", f"tag={fs.tag},socket={fs.sock}"]
+        if landlock.abi_version() is not None:
+            # CH's --landlock pins its configured paths automatically, but does
+            # not inspect qcow2 backing headers beforehand, so grant read-only
+            # access to the resolved base image explicitly.
+            argv += [
+                "--landlock",
+                "--landlock-rules", f"path={Path(spec.base_image).resolve()},access=r",
+            ]
         return argv
 
     def _wait_api(self, name: str, timeout: int = 30) -> None:

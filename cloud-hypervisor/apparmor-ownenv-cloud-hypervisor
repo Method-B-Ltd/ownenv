@@ -2,10 +2,11 @@
 # package install; disable by symlinking
 # /etc/apparmor.d/ownenv-cloud-hypervisor into /etc/apparmor.d/disable/.
 #
-# Threat-model boundary: one static profile covers all of a user's VMs, so
-# AppArmor enforces host-vs-VM isolation (no IP networking, no exec, read-only
-# base/seed/firmware, no access to home/config/secrets) rather than per-VM
-# isolation between two VMs owned by the same user.
+# Defence-in-depth boundary: one static AppArmor profile enforces host-vs-VM
+# isolation across all of a user's VMs (no IP networking, no exec, read-only
+# base/seed/firmware, no access to home/config/secrets), while Cloud
+# Hypervisor's `--landlock` adds per-VM filesystem isolation between sibling
+# VMs owned by the same user.
 
 abi <abi/4.0>,
 include <tunables/global>
