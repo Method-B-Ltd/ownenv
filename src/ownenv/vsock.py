@@ -2,18 +2,24 @@
 
 Runs all vsock forwards (guest -> host egress and direct services) and `expose`
 listeners (host -> guest loopback) for a session in a single asyncio process.
-Access control is DAC on the VM's 0700 runtime directory.
+Access control layers DAC on the VM's 0700 runtime directory with AppArmor
+and per-session Landlock self-sandboxing.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import ipaddress
 import logging
 import os
 import signal
+import socket
 import struct
+import sys
 from dataclasses import dataclass
+
+from . import landlock
 
 log = logging.getLogger("ownenv.vsock")
 
@@ -54,7 +60,16 @@ def parse_forward(spec: str) -> ForwardRule:
     host, tsep, tport = target.rpartition(":")
     if not tsep or not host or not tport.isdigit():
         raise ValueError(f"bad --forward {spec!r}; target must be HOST:PORT or unix:/path")
-    return ForwardRule(vsock_port=vsock_port, target_host=host, target_port=int(tport))
+    if host.startswith("[") or host.endswith("]"):
+        if not (host.startswith("[") and host.endswith("]")):
+            raise ValueError(f"bad --forward {spec!r}; unmatched brackets in host")
+        host = host[1:-1]
+        if not host:
+            raise ValueError(f"bad --forward {spec!r}; empty host")
+    port = int(tport)
+    if not 1 <= port <= 65535:
+        raise ValueError(f"bad --forward {spec!r}; target port must be in 1..65535")
+    return ForwardRule(vsock_port=vsock_port, target_host=host, target_port=port)
 
 
 def parse_expose(spec: str) -> ExposeRule:
@@ -108,8 +123,66 @@ async def splice(
 def _unlink_quiet(path: str) -> None:
     try:
         os.unlink(path)
-    except FileNotFoundError:
+    except (FileNotFoundError, PermissionError):
         pass
+
+
+def _is_ip_literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return True
+
+
+def _prepare_landlock(forwards: list[ForwardRule]) -> tuple[tuple[str, ...], list[int]]:
+    """Pre-warm lazy stdlib/NSS state before binding sockets or restricting.
+
+    Note: Landlock ABI <= 8 does not mediate connect(2) on pathname Unix
+    sockets (only bind/open/unlink/TCP/signals/abstract sockets), so no
+    filesystem rules are granted for `unix:/path` targets.
+    """
+    # socket.getaddrinfo() lazily imports encodings.idna on its first call;
+    # import it before locking down filesystem reads.
+    import encodings.idna  # noqa: F401
+
+    tcp_ports: list[int] = []
+    hostname_targets: list[tuple[str, int]] = []
+    for rule in forwards:
+        if rule.target_unix or rule.target_port is None:
+            continue
+        tcp_ports.append(rule.target_port)
+        if not _is_ip_literal(rule.target_host):
+            hostname_targets.append((rule.target_host, rule.target_port))
+
+    read_only_files: tuple[str, ...] = ()
+    if hostname_targets:
+        # Pre-load asyncio's executor module and glibc NSS modules in the main
+        # thread (without spawning worker threads) so future hostname lookups
+        # work under Landlock and any later executor threads inherit the domain.
+        import concurrent.futures.thread  # noqa: F401
+
+        for host, port in hostname_targets:
+            try:
+                socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            except OSError:
+                pass
+        read_only_files = ("/etc/hosts", "/etc/nsswitch.conf")
+
+    return read_only_files, tcp_ports
+
+
+def _apply_landlock(read_only_files: tuple[str, ...], tcp_ports: list[int]) -> int | None:
+    abi = landlock.restrict(
+        read_only_files=read_only_files,
+        tcp_connect_ports=tcp_ports,
+    )
+    if abi is not None:
+        log.info(
+            "landlock active (ABI v%d, tcp_connect_ports=%s)",
+            abi, sorted(set(tcp_ports)),
+        )
+    return abi
 
 
 def _make_forward_handler(rule: ForwardRule):
@@ -165,16 +238,27 @@ async def serve(
     *,
     expose_vsock_port: int = 7000,
     expose_secret: bytes = b"",
+    apply_landlock: bool = True,
 ) -> None:
-    """Bind every forward and expose unix socket, then serve until signalled."""
+    """Bind every forward and expose unix socket, engage Landlock, then serve until signalled."""
+    read_only_files, tcp_ports = _prepare_landlock(forwards) if apply_landlock else ((), [])
+    # Python 3.13+ unlinks listening sockets in Server.close() unless disabled;
+    # under Landlock REMOVE_FILE is intentionally denied, and egress.py owns cleanup.
+    unix_srv_kw: dict[str, object] = {"start_serving": False}
+    if sys.version_info >= (3, 13):
+        unix_srv_kw["cleanup_socket"] = False
+
     bound_paths: list[str] = []
     servers: list[asyncio.AbstractServer] = []
+    landlocked = False
     try:
         for rule in forwards:
             path = f"{vsock_socket}_{rule.vsock_port}"
             _unlink_quiet(path)
             os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-            srv = await asyncio.start_unix_server(_make_forward_handler(rule), path=path)
+            srv = await asyncio.start_unix_server(
+                _make_forward_handler(rule), path=path, **unix_srv_kw,
+            )
             bound_paths.append(path)
             servers.append(srv)
             log.info("forward %s -> %s", path, rule.label)
@@ -185,13 +269,23 @@ async def serve(
             handler = _make_expose_handler(
                 vsock_socket, expose_vsock_port, rule.guest_port, expose_secret,
             )
-            srv = await asyncio.start_unix_server(handler, path=rule.unix_path)
+            srv = await asyncio.start_unix_server(
+                handler, path=rule.unix_path, **unix_srv_kw,
+            )
             bound_paths.append(rule.unix_path)
             servers.append(srv)
             log.info(
                 "expose %s -> %s vsock %d -> loopback:%d",
                 rule.unix_path, vsock_socket, expose_vsock_port, rule.guest_port,
             )
+
+        # Restrict before calling listen()/accept() so no untrusted connection
+        # can ever be queued or handled outside the Landlock domain.
+        if apply_landlock:
+            landlocked = _apply_landlock(read_only_files, tcp_ports) is not None
+
+        for srv in servers:
+            await srv.start_serving()
 
         stop = asyncio.Event()
         loop = asyncio.get_running_loop()
@@ -206,8 +300,9 @@ async def serve(
             srv.close()
         for srv in servers:
             await srv.wait_closed()
-        for path in bound_paths:
-            _unlink_quiet(path)
+        if not landlocked:
+            for path in bound_paths:
+                _unlink_quiet(path)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -482,6 +482,27 @@ def print_report(name: str) -> None:
             print(f"  {line}")
 
 
+def _unix_sockets_listening(paths: list[Path]) -> bool:
+    """True when every path in PATHS is bound AND listening (`__SO_ACCEPTCON`) in `/proc/net/unix`."""
+    if not paths:
+        return True
+    try:
+        lines = Path("/proc/net/unix").read_text(encoding="utf-8", errors="replace").splitlines()[1:]
+    except OSError:
+        return all(sock.exists() for sock in paths)
+    listening: set[str] = set()
+    for line in lines:
+        fields = line.split(None, 7)
+        # Num RefCount Protocol Flags Type St Inode Path
+        # __SO_ACCEPTCON (00010000), SOCK_STREAM (0001), SS_UNCONNECTED (01)
+        if len(fields) == 8 and fields[3] == "00010000" and fields[4] == "0001" and fields[5] == "01":
+            listening.add(fields[7])
+    return all(
+        str(sock) in listening or os.path.realpath(sock) in listening
+        for sock in paths
+    )
+
+
 def _start_vsock(
     name: str,
     argv: list[str],
@@ -526,7 +547,7 @@ def _start_vsock(
             raise RuntimeError(
                 f"ownenv-vsock failed to start (see `journalctl --user -u {unit}`):\n  {detail}"
             )
-        if all(sock.exists() for sock in expected_sockets):
+        if _unix_sockets_listening(expected_sockets):
             return handle
         time.sleep(0.05)
     handle.stop()
@@ -659,6 +680,7 @@ def egress(
     mitm: _UserUnit | None = None
     listener: _UserUnit | None = None
     secret_file: Path | None = None
+    expected: list[Path] = []
     exposed_ports = list(expose or [])
     try:
         mitm = _start_mitm(
@@ -767,5 +789,7 @@ def egress(
             mitm.stop()
         for a in addons:
             a.unlink(missing_ok=True)
+        for sock in expected:
+            sock.unlink(missing_ok=True)
         for port in exposed_ports:
             expose_socket(name, port).unlink(missing_ok=True)

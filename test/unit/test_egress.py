@@ -258,6 +258,24 @@ def test_vsock_cli_reads_expose_secret_file(monkeypatch, tmp_path):
     assert seen["secret"] == bytes.fromhex(secret_hex)
 
 
+def test_unix_sockets_listening_distinguishes_bound_from_listening(tmp_path):
+    import socket as sock_mod
+
+    sock_path = tmp_path / "srv.sock"
+    assert not egress._unix_sockets_listening([sock_path])
+    s = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
+    try:
+        s.bind(str(sock_path))
+        # Bound but not yet listening: must not report ready.
+        assert sock_path.exists()
+        assert not egress._unix_sockets_listening([sock_path])
+        s.listen(1)
+        assert egress._unix_sockets_listening([sock_path])
+    finally:
+        s.close()
+    assert not egress._unix_sockets_listening([sock_path])
+
+
 def test_start_vsock_handles_launch_error_and_socket_timeout(monkeypatch, tmp_path):
     calls: list[tuple[str, ...]] = []
 
@@ -327,6 +345,10 @@ def test_egress_expose_secret_file_mode_and_cleanup(monkeypatch, tmp_path):
         seen["mode"] = stat.S_IMODE(sf.stat().st_mode)
         seen["content"] = sf.read_text()
         seen["argv"] = list(argv)
+        seen["expected"] = list(expected)
+        for sock in expected:
+            sock.parent.mkdir(parents=True, exist_ok=True)
+            sock.write_text("")
         return _FakeUnit()
 
     monkeypatch.setattr(egress, "_start_vsock", fake_start_vsock)
@@ -340,11 +362,18 @@ def test_egress_expose_secret_file_mode_and_cleanup(monkeypatch, tmp_path):
         assert seen["mode"] == 0o600
         assert seen["content"] == secret_hex
         assert secret_hex not in " ".join(seen["argv"])
+        # All expected sockets (forward + expose) are cleaned up by egress() on teardown,
+        # since Landlocked ownenv-vsock intentionally cannot unlink them itself.
+        assert all(not sock.exists() for sock in seen["expected"])
 
-        # Secret file is also unlinked in finally: if _start_vsock raises.
+        # Secret file and any bound sockets are also unlinked in finally: if _start_vsock raises.
         def failing_start_vsock(name, argv, expected, **_):
             sf = Path(argv[argv.index("--expose-secret-file") + 1])
             seen["failed_sf"] = sf
+            seen["failed_expected"] = list(expected)
+            for sock in expected:
+                sock.parent.mkdir(parents=True, exist_ok=True)
+                sock.write_text("")
             assert sf.exists()
             raise RuntimeError("boom")
 
@@ -356,6 +385,7 @@ def test_egress_expose_secret_file_mode_and_cleanup(monkeypatch, tmp_path):
             ):
                 pass
         assert not seen["failed_sf"].exists()
+        assert all(not sock.exists() for sock in seen["failed_expected"])
     finally:
         srv.close()
 

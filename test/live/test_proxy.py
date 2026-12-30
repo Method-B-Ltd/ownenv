@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-from ownenv import config, modules, vsock
+from ownenv import config, landlock, modules, vsock
 from ownenv.egress import _VSOCK_HARDENING
 from ownenv.vmm import VmSpec
 from vm_helpers import find_built_image, guest_egress, running_vm, setpriv_prefix, sh
@@ -318,6 +318,7 @@ def test_proxy_connects_to_confined_ownenv_vsock(proxy_guest: _ProxyGuest) -> No
 
     # Install ownenv-vsock and its AppArmor profile at their packaged paths.
     vm.push(vm_name, b"", "/usr/lib/python3/dist-packages/ownenv/__init__.py", mode="0644")
+    vm.push(vm_name, Path(landlock.__file__).read_bytes(), "/usr/lib/python3/dist-packages/ownenv/landlock.py", mode="0644")
     vm.push(vm_name, Path(vsock.__file__).read_bytes(), "/usr/lib/python3/dist-packages/ownenv/vsock.py", mode="0644")
     vm.push(
         vm_name,
@@ -391,10 +392,14 @@ while True:
         f"--vsock-socket {ch_vsock} --expose-secret-file {secret_file} "
         f"--expose-vsock-port 7000 --expose {BACKEND_SOCK}:8000",
     )
+    listen_check = (
+        f"awk -v p={shlex.quote(BACKEND_SOCK)} '$4==\"00010000\" && $5==\"0001\" && $6==\"01\" && $8==p "
+        f"{{f=1}} END {{exit !f}}' /proc/net/unix"
+    )
     deadline = time.monotonic() + 10.0
-    while time.monotonic() < deadline and sh(vm, vm_name, f"[ -S {BACKEND_SOCK} ]", check=False).returncode != 0:
+    while time.monotonic() < deadline and sh(vm, vm_name, listen_check, check=False).returncode != 0:
         time.sleep(0.1)
-    assert sh(vm, vm_name, f"[ -S {BACKEND_SOCK} ]", check=False).returncode == 0
+    assert sh(vm, vm_name, listen_check, check=False).returncode == 0
 
     vpid = sh(
         vm, vm_name,

@@ -942,6 +942,22 @@ def test_ownenv_postrm_and_packaging_wiring():
     assert "netlink" not in rules
     assert "addr=@**," in rules
     assert "peer=(addr=@**)," in rules
+    assert "/run/** rw," in rules
+    assert "/tmp/** rw," in rules
+    assert "owner @{HOME}/** rw," in rules
+    assert "deny /dev/kvm" not in rules
+    for denied in (
+        "deny @{HOME}/.Private{,/**} mrwklx,",
+        "deny @{HOMEDIRS}/.ecryptfs/*/.Private{,/**} mrwklx,",
+        "deny @{HOME}/.local/share/ownenv{,/**} rw,",
+        "deny @{HOME}/.config/ownenv{,/**} rw,",
+        "deny /run/user/*/ownenv/*/{session.json,shell.*,.expose.secret.*} rw,",
+        "deny /run/user/*/ownenv/*/expose.secret w,",
+        "deny /run/user/*/ownenv-ch/*/{api.sock,",
+        "ownenv-proxy-conf",
+        "1Password*",
+    ):
+        assert denied in rules, f"ownenv-vsock profile missing explicit deny {denied!r}"
     for line in profile.splitlines():
         stripped = line.split("#", 1)[0].strip()
         assert not re.search(r"\b[rmwkal]*[iIpPuUcC]+[xX]\b", stripped), (

@@ -2,10 +2,19 @@
 # install; disable by symlinking /etc/apparmor.d/ownenv-vsock into
 # /etc/apparmor.d/disable/.
 #
-# Threat-model boundary: one static profile covers all of a user's sessions,
-# so AppArmor enforces host-vs-forwarder isolation (no UDP/netlink, no exec,
-# no access to $HOME/secrets/configs/CA/disk images/CH api.sock) rather than
-# per-session isolation between two sessions owned by the same user.
+# Defence-in-depth split:
+#   - AppArmor sets the outer ceiling for all of a user's sessions: no exec,
+#     no UDP/netlink/raw sockets, no abstract/autobound Unix sockets, and
+#     explicit denies on sensitive host paths and control/agent sockets, while
+#     allowing user-configured `connect = "unix:/path"` services under /run,
+#     /tmp, and $HOME without needing root or a local drop-in.
+#   - Landlock (applied inside ownenv-vsock right after binding its listening
+#     sockets, before calling listen()/accept()) enforces per-session isolation:
+#     exact TCP connect ports, zero TCP binds, zero post-startup filesystem
+#     access (open/write/unlink/bind), and scoped signals / abstract sockets.
+#     (Linux Landlock ABI <= 8 does not mediate connect(2) on pathname Unix
+#     sockets, so AppArmor's explicit deny list below remains the boundary for
+#     sensitive pathname sockets.)
 
 abi <abi/4.0>,
 include <tunables/global>
@@ -35,22 +44,41 @@ profile ownenv-vsock /usr/bin/ownenv-vsock flags=(attach_disconnected) {
   /usr/lib/python3/dist-packages/ownenv/ r,
   /usr/lib/python3/dist-packages/ownenv/** r,
 
-  # Block <abstractions/python>'s writable cache and user-site paths in $HOME.
-  deny owner @{HOME}/.cache/Python{,/**} rw,
-  deny owner @{HOME}/.local/lib/python*{,/**} mr,
+  # Block <abstractions/base>'s eCryptfs inherit-execute leak and
+  # <abstractions/python>'s writable cache / user-site paths.
+  deny @{HOME}/.Private{,/**} mrwklx,
+  deny @{HOMEDIRS}/.ecryptfs/*/.Private{,/**} mrwklx,
+  deny @{HOME}/.cache/Python{,/**} rw,
+  deny @{HOME}/.local/lib/python*{,/**} mrw,
 
-  # Per-VM hybrid-vsock sockets (CH `vsock` and `vsock_<port>` forward listeners).
-  owner /run/user/*/ownenv-ch/*/vsock rw,
-  owner /run/user/*/ownenv-ch/*/vsock_[0-9]* rw,
+  # Explicit denies (override the broad user-service rules below) for sensitive
+  # host paths, ownenv state/config/CA/agents/VM control files, system daemons,
+  # and user session/agent/desktop/editor/multiplexer sockets.
+  deny @{HOME}/.local/share/ownenv{,/**} rw,
+  deny @{HOME}/.local/state/ownenv{,/**} rw,
+  deny @{HOME}/.config/ownenv{,/**} rw,
+  deny @{HOME}/{.ssh,.gnupg,.aws,.azure,.kube,.docker,.netrc,.git-credentials,.npmrc,.pypirc,.password-store,.mozilla,.1password,.bitwarden-ssh-agent.sock,.colima,.lima,.tmux,.local/share/keyrings}{,/**} rw,
+  deny @{HOME}/.config/{gcloud,gh,sops,emacs/server}{,/**} rw,
+  deny @{HOME}/.emacs.d/server{,/**} rw,
 
-  # Per-session expose sockets and one-shot expose secret file.
-  owner /run/user/*/ownenv/*/expose/ rw,
-  owner /run/user/*/ownenv/*/expose/*.sock rw,
-  owner /run/user/*/ownenv/*/expose.secret r,
+  deny /run/user/*/ownenv-ch/*/{api.sock,api.sock.lock,fs-*.sock,serial.log,*.lock,*.log} rw,
+  deny /run/user/*/ownenv/build-seed.img rw,
+  deny /run/user/*/ownenv/*/{session.json,shell.*,.expose.secret.*} rw,
+  deny /run/user/*/ownenv/*/expose.secret w,
 
-  # Shipped direct Unix-socket host service (llamadillo module).
-  /run/llamadillo/llama.sock rw,
+  deny /run/user/*/{bus,dbus-1,systemd,credentials,gnupg,keyring,gcr,openssh_agent,ssh-agent*,ssh-*,gpg-agent*,1Password*,1password*,bitwarden*,keepassxc*,rbw*,pipewire*,pulse,wayland*,gnome-*,sway-ipc.*,i3,hypr,kitty*,wezterm,tmux-*,screen,nvim.*,emacs,vscode-*,code-*,docker*,podman*,containers,libpod,at-spi*,dconf,gvfs*,gvfsd,speech-dispatcher,pk-debconf-socket,snap.*,snapd*,flatpak*,app,doc,p11-kit,pkcs11,kwallet*,xdg-desktop-portal*}{,/**} rw,
+  deny /run/{avahi-daemon,boltd,dbus,systemd,credentials,docker,docker.sock,containerd,nri,podman,crio,libvirt,udev,udisks2,gdm3,snapd*,polkit*,lxd,incus,multipass*,openvpn*,salt,tailscale,sudo,sudo-rs,sshd,ssh-unix-local,ownenv-proxy,ownenv-proxy-conf,ownenv-cache,squid,wpa_supplicant,NetworkManager,screen,cups,pcscd,nscd,sssd,speech-dispatcher,spice-vdagentd,tpm2-tss}{,/**} rw,
+  deny /tmp/{ssh-*,gpg-*,agent.*,tmux-*,screen*,uscreens,nvim.*,emacs*,kitty*,i3-*,sway-ipc.*,vscode-*,code-*,wayland-*,pulse-*,dbus-*,.X11-unix,.ICE-unix}{,/**} rw,
 
-  # Custom direct `unix:/path` services or XDG_RUNTIME_DIR overrides go here.
+  # Ownenv's hybrid-vsock / expose sockets (DAC 0700 on /run/user/<uid> gates
+  # cross-UID access; expose.secret is read-only via the write deny above) and
+  # user-configured direct `unix:/path` host services (including shipped modules
+  # such as /run/llamadillo/llama.sock). Intentionally `rw` only (no m, l, k, x);
+  # Landlock blocks all post-startup file opens, writes, unlinks, and socket binds.
+  /run/** rw,
+  /tmp/** rw,
+  owner @{HOME}/** rw,
+
+  # Custom paths outside /run, /tmp, and $HOME (e.g. /var/lib/...) go here.
   include if exists <local/ownenv-vsock>
 }
