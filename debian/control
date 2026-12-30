@@ -49,6 +49,7 @@ Depends:
  ${misc:Depends},
 Recommends:
  ownenv,
+ apparmor,
 Description: virtiofsd with ownenv's read-only and hidden path rules
  Patched virtiofsd enforcing read-only and hidden path rules on the host,
  installed under /usr/lib/ownenv so it does not conflict with distro virtiofsd.

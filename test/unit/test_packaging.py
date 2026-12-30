@@ -705,3 +705,128 @@ def test_ch_postrm_and_packaging_wiring():
             capture_output=True, text=True,
         )
         assert r.returncode == 0, r.stderr
+
+
+# -- ownenv-virtiofsd AppArmor profile & maintainer scripts ------------------
+
+VFSD_DIR = DEBIAN.parent / "virtiofsd"
+VFSD_PROFILE = "/usr/share/ownenv/virtiofsd/apparmor-ownenv-virtiofsd"
+
+
+@pytest.fixture
+def vfsd_aa(tmp_path):
+    return _aa_harness(tmp_path, DEBIAN, "ownenv-virtiofsd.postinst", "ownenv-virtiofsd")
+
+
+def test_virtiofsd_postinst_links_loads_and_handles_opt_outs(vfsd_aa):
+    vfsd_aa.parser()
+    r = vfsd_aa.run()
+    assert r.returncode == 0 and r.stdout == r.stderr == ""
+    assert os.readlink(vfsd_aa.link) == VFSD_PROFILE
+    assert vfsd_aa.loads() == [f"-r -W {vfsd_aa.link}"]
+
+    # Container / chroot (no booted systemd): linked but never loaded into host kernel.
+    shutil.rmtree(vfsd_aa.root / "run/systemd/system")
+    r = vfsd_aa.run()
+    assert "linked but not loaded" in r.stdout and len(vfsd_aa.loads()) == 1
+    (vfsd_aa.root / "run/systemd/system").mkdir()
+    (vfsd_aa.root / "run/systemd/container").write_text("lxc\n")
+    r = vfsd_aa.run()
+    assert "linked but not loaded" in r.stdout and len(vfsd_aa.loads()) == 1
+    (vfsd_aa.root / "run/systemd/container").unlink()
+
+    # Admin disable link is respected.
+    (vfsd_aa.root / "etc/apparmor.d/disable").mkdir()
+    (vfsd_aa.root / "etc/apparmor.d/disable/ownenv-virtiofsd").symlink_to(
+        "/etc/apparmor.d/ownenv-virtiofsd"
+    )
+    r = vfsd_aa.run()
+    assert "disabled by an admin" in r.stdout and len(vfsd_aa.loads()) == 1
+    (vfsd_aa.root / "etc/apparmor.d/disable/ownenv-virtiofsd").unlink()
+
+    # Kernel AppArmor disabled -> one-line notice, no load.
+    (vfsd_aa.root / "sys/module/apparmor/parameters/enabled").write_text("N\n")
+    r = vfsd_aa.run()
+    assert r.returncode == 0 and "not enabled in this kernel" in r.stdout and len(vfsd_aa.loads()) == 1
+    (vfsd_aa.root / "sys/module/apparmor/parameters/enabled").write_text("Y\n")
+
+    # Parser failure warns on stderr but does not fail package install.
+    vfsd_aa.parser(rc=1)
+    r = vfsd_aa.run()
+    assert r.returncode == 0 and "bad rule" in r.stderr and "did not load" in r.stderr and len(vfsd_aa.loads()) == 2
+
+    # Admin's own non-symlink profile file is preserved.
+    vfsd_aa.parser(rc=0)
+    vfsd_aa.link.unlink()
+    vfsd_aa.link.write_text("profile ownenv-virtiofsd { }\n")
+    assert vfsd_aa.run().returncode == 0
+    assert not vfsd_aa.link.is_symlink() and vfsd_aa.link.read_text() == "profile ownenv-virtiofsd { }\n"
+
+    # Missing apparmor package -> one-line notice, no link created.
+    shutil.rmtree(vfsd_aa.root / "etc/apparmor.d")
+    r = vfsd_aa.run(path_has_parser=False)
+    assert r.returncode == 0 and "apt install apparmor" in r.stdout and not vfsd_aa.link.exists()
+
+
+def test_virtiofsd_postrm_and_packaging_wiring():
+    from ownenv.vmm.ch import _VIRTIOFSD_HARDENING
+
+    assert (
+        _script_function(DEBIAN, "ownenv-virtiofsd.postinst", "ownenv_live_kernel")
+        == _script_function(DEBIAN, "ownenv-virtiofsd.postrm", "ownenv_live_kernel")
+    )
+
+    postinst = (DEBIAN / "ownenv-virtiofsd.postinst").read_text()
+    assert postinst.count("#DEBHELPER#") == 1
+    assert postinst.index("ownenv_apparmor\n") < postinst.index("\n#DEBHELPER#\n")
+
+    postrm = (DEBIAN / "ownenv-virtiofsd.postrm").read_text()
+    remove = postrm[postrm.index('"$1" = remove'):postrm.index('"$1" = purge')]
+    assert "apparmor_parser -R" in remove and "rm -f /etc/apparmor.d/ownenv-virtiofsd" in remove
+    assert "&& ownenv_live_kernel;" in remove
+    purge = postrm[postrm.index('"$1" = purge'):]
+    assert "rm -f /etc/apparmor.d/disable/ownenv-virtiofsd" in purge
+
+    install = (DEBIAN / "ownenv-virtiofsd.install").read_text()
+    assert "virtiofsd/apparmor-ownenv-virtiofsd usr/share/ownenv/virtiofsd/" in install
+    stanzas = (DEBIAN / "control").read_text().split("\n\n")
+    vfsd_stanza = next(s for s in stanzas if s.startswith("Package: ownenv-virtiofsd\n"))
+    assert "apparmor," in vfsd_stanza
+
+    for expected in (
+        "NoNewPrivileges=yes",
+        "LockPersonality=yes",
+        "RestrictRealtime=yes",
+        "MemoryDenyWriteExecute=yes",
+        "RestrictAddressFamilies=AF_UNIX",
+        "SystemCallArchitectures=native",
+        "RestrictSUIDSGID=yes",
+        "LimitCORE=0",
+    ):
+        assert expected in _VIRTIOFSD_HARDENING
+    assert "UMask=0077" not in _VIRTIOFSD_HARDENING
+
+    profile = (VFSD_DIR / "apparmor-ownenv-virtiofsd").read_text()
+    assert "profile ownenv-virtiofsd /usr/lib/ownenv/virtiofsd" in profile
+    assert "userns," in profile
+    assert "network inet" not in profile
+    assert "network unix" not in profile
+    assert "addr=@**," in profile
+    assert "peer=(addr=@**)," in profile
+    assert "deny /dev/kvm rwkl," in profile
+    assert "deny @{HOME}/.local/share/ownenv/{ch,ca}{,/**} rwkl," in profile
+    assert "deny mount -> /run/user/*/ownenv-ch{,/**}," in profile
+    assert "deny pivot_root @{HOME}/" in profile
+    for line in profile.splitlines():
+        stripped = line.split("#", 1)[0].strip()
+        assert not re.search(r"\b[rmwkal]*[iIpPuUcC]+[xX]\b", stripped), (
+            f"virtiofsd profile must not grant exec: {line!r}"
+        )
+
+    parser = shutil.which("apparmor_parser", path=os.environ.get("PATH", "") + ":/usr/sbin:/sbin")
+    if parser:
+        r = subprocess.run(
+            [parser, "-Q", "-K", str(VFSD_DIR / "apparmor-ownenv-virtiofsd")],
+            capture_output=True, text=True,
+        )
+        assert r.returncode == 0, r.stderr

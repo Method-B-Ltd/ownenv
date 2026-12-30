@@ -31,6 +31,7 @@ from ownenv import access, config, modules
 from ownenv.vmm import VmmError, VmSpec
 from ownenv.vmm.ch import (
     _CH_HARDENING,
+    _VIRTIOFSD_HARDENING,
     cloud_hypervisor_binary,
     cloudhv_firmware,
     virtiofsd_binary,
@@ -87,8 +88,13 @@ def test_cloud_hypervisor_runs_confined_under_apparmor() -> None:
         if config.FROM_CHECKOUT
         else config.SHARE / "cloud-hypervisor" / "apparmor-ownenv-cloud-hypervisor"
     )
-    if not profile_src.is_file():
-        pytest.skip(f"profile not found at {profile_src}")
+    vfsd_profile_src = (
+        config.SHARE.parent / "virtiofsd" / "apparmor-ownenv-virtiofsd"
+        if config.FROM_CHECKOUT
+        else config.SHARE / "virtiofsd" / "apparmor-ownenv-virtiofsd"
+    )
+    if not profile_src.is_file() or not vfsd_profile_src.is_file():
+        pytest.skip(f"profile not found at {profile_src} or {vfsd_profile_src}")
 
     tmpl = config.Template.load("ubuntu")
     spec = VmSpec(
@@ -131,7 +137,12 @@ def test_cloud_hypervisor_runs_confined_under_apparmor() -> None:
             vm.push(VM_NAME, fw_bin.read_bytes(), "/usr/lib/ownenv/CLOUDHV.fd", mode="0644")
             vm.push(VM_NAME, vfsd_bin.read_bytes(), "/usr/lib/ownenv/virtiofsd", mode="0755")
             vm.push(VM_NAME, profile_src.read_bytes(), "/etc/apparmor.d/ownenv-cloud-hypervisor", mode="0644")
-            sh(vm, VM_NAME, "apparmor_parser -r -W /etc/apparmor.d/ownenv-cloud-hypervisor")
+            vm.push(VM_NAME, vfsd_profile_src.read_bytes(), "/etc/apparmor.d/ownenv-virtiofsd", mode="0644")
+            sh(
+                vm, VM_NAME,
+                "apparmor_parser -r -W /etc/apparmor.d/ownenv-cloud-hypervisor "
+                "/etc/apparmor.d/ownenv-virtiofsd",
+            )
 
             # Start user's systemd manager and stage disk images + runtime dirs.
             sh(
@@ -149,15 +160,19 @@ def test_cloud_hypervisor_runs_confined_under_apparmor() -> None:
             vm.push(VM_NAME, b"\0" * (1 << 20), guest_secret, mode="0600")
             sh(vm, VM_NAME, f"chown {uid}:{uid} {guest_base} {guest_overlay} {guest_seed} {guest_secret}")
 
-            # Start virtiofsd for the inner VM as `user`.
+            # Start confined virtiofsd (`--sandbox namespace`) for the inner VM as `user`.
             user_env = f"XDG_RUNTIME_DIR=/run/user/{uid} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus"
             fs_sock = f"{guest_rundir}/fs-ws.sock"
+            vfsd_prop_flags = " ".join(
+                f"-p {shlex.quote(p)}"
+                for p in (*_VIRTIOFSD_HARDENING, "RestrictNamespaces=user mnt pid net")
+            )
             sh(
                 vm, VM_NAME,
                 f"{setpriv_prefix()} env {user_env} systemd-run --user --unit=inner-vfsd "
-                f"--service-type=simple --expand-environment=no -- "
-                f"/usr/lib/ownenv/virtiofsd --socket-path {fs_sock} --shared-dir /tmp/inner-ws "
-                f"--cache auto --sandbox none",
+                f"--service-type=simple --expand-environment=no {vfsd_prop_flags} -- "
+                f"/usr/bin/env -i -- /usr/lib/ownenv/virtiofsd --socket-path {fs_sock} "
+                f"--shared-dir /tmp/inner-ws --cache auto --sandbox namespace",
             )
             deadline = time.monotonic() + 10.0
             while time.monotonic() < deadline:
@@ -165,7 +180,14 @@ def test_cloud_hypervisor_runs_confined_under_apparmor() -> None:
                     break
                 if sh(vm, VM_NAME, f"{setpriv_prefix()} env {user_env} systemctl --user is-active inner-vfsd", check=False).returncode != 0:
                     jlog = sh(vm, VM_NAME, f"{setpriv_prefix()} env {user_env} journalctl --user -u inner-vfsd --no-pager -n 30", check=False).stdout
-                    raise AssertionError(f"inner virtiofsd exited early\n--- journal ---\n{jlog}")
+                    vdenials = sh(
+                        vm, VM_NAME,
+                        "dmesg 2>/dev/null | grep -E 'apparmor=\"DENIED\".*profile=\"ownenv-virtiofsd' || true",
+                        check=False,
+                    ).stdout.strip()
+                    raise AssertionError(
+                        f"inner virtiofsd exited early\n--- denials ---\n{vdenials}\n--- journal ---\n{jlog}"
+                    )
                 time.sleep(0.1)
             else:
                 raise AssertionError(f"virtiofsd socket {fs_sock} did not appear")
@@ -250,6 +272,12 @@ def test_cloud_hypervisor_runs_confined_under_apparmor() -> None:
             # Positive workload must produce zero AppArmor denials before negative probes run.
             denials = _ch_apparmor_denials(vm, VM_NAME)
             assert not denials, f"unexpected AppArmor denials during normal operation:\n{denials}"
+            vfsd_denials = sh(
+                vm, VM_NAME,
+                "dmesg 2>/dev/null | grep -E 'apparmor=\"DENIED\".*profile=\"ownenv-virtiofsd' || true",
+                check=False,
+            ).stdout.strip()
+            assert not vfsd_denials, f"unexpected virtiofsd AppArmor denials:\n{vfsd_denials}"
 
             # Negative confinement checks:
             # 1. Opening a forbidden file owned by the same user in $HOME must be denied.

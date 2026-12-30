@@ -59,6 +59,52 @@ _CH_HARDENING = (
     "LimitCORE=0",
 )
 
+# `UMask=0077` is intentionally omitted so guest-created workspace files retain
+# their permissions; `RestrictSUIDSGID=yes` deliberately blocks guests from
+# creating SUID/SGID files on host workspaces; `RestrictNamespaces=` is chosen
+# per sandbox mode.
+_VIRTIOFSD_HARDENING = (
+    "NoNewPrivileges=yes",
+    "LockPersonality=yes",
+    "RestrictRealtime=yes",
+    "MemoryDenyWriteExecute=yes",
+    "RestrictAddressFamilies=AF_UNIX",
+    "SystemCallArchitectures=native",
+    "RestrictSUIDSGID=yes",
+    "LimitCORE=0",
+)
+
+_USERNS_RESTRICT_SYSCTL = Path("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+_USERNS_CLONE_SYSCTL = Path("/proc/sys/kernel/unprivileged_userns_clone")
+_MAX_USERNS_SYSCTL = Path("/proc/sys/user/max_user_namespaces")
+_SYSTEMD_CONTAINER = Path("/run/systemd/container")
+_VIRTIOFSD_APPARMOR_LINK = Path("/etc/apparmor.d/ownenv-virtiofsd")
+_VIRTIOFSD_APPARMOR_DISABLE = Path("/etc/apparmor.d/disable/ownenv-virtiofsd")
+
+
+def _read_sysctl(path: Path) -> str | None:
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return None
+
+
+def _virtiofsd_sandbox_mode(vfsd: str) -> str:
+    """Use `namespace` when unprivileged userns is permitted for VFSD, else `none`."""
+    if _read_sysctl(_USERNS_CLONE_SYSCTL) == "0" or _read_sysctl(_MAX_USERNS_SYSCTL) == "0":
+        return "none"
+    if _read_sysctl(_USERNS_RESTRICT_SYSCTL) != "1":
+        return "namespace"
+    if (
+        Path(vfsd).resolve() == (LIBDIR / "virtiofsd").resolve()
+        and _VIRTIOFSD_APPARMOR_LINK.exists()
+        and not (_VIRTIOFSD_APPARMOR_DISABLE.exists() or _VIRTIOFSD_APPARMOR_DISABLE.is_symlink())
+        and not _SYSTEMD_CONTAINER.exists()
+        and shutil.which("apparmor_parser", path=os.environ.get("PATH", "") + ":/usr/sbin:/sbin")
+    ):
+        return "namespace"
+    return "none"
+
 _TITLE_PUSH = b"\x1b[22;0t"
 _TITLE_POP = b"\x1b[23;0t"
 
@@ -601,31 +647,58 @@ class CloudHypervisor:
     def _start_virtiofsd(self, spec: VmSpec) -> None:
         mounts = self._fs_mounts(spec)
         vfsd = virtiofsd_binary() if mounts else None
-        for fs in mounts:
-            if fs.create:
-                fs.host_dir.mkdir(parents=True, exist_ok=True)
-            argv = [
-                vfsd, "--socket-path", str(fs.sock), "--shared-dir", str(fs.host_dir),
-                "--cache", "auto",
-                "--sandbox", "none",  # unprivileged user unit cannot enter virtiofsd's mount sandbox
-            ]
-            if fs.readonly_all:
-                argv += ["--readonly"]
-            for rel in fs.readonly:
-                argv += ["--readonly-path", rel]
-            for rel in fs.hidden:
-                argv += ["--hidden-path", rel]
-            for nm in fs.readonly_names:
-                argv += ["--readonly-name", nm]
-            self._launch(fs.unit, argv, description=f"ownenv-virtiofsd {spec.name}:{fs.tag}")
+        sandbox = _virtiofsd_sandbox_mode(vfsd) if vfsd else "none"
+        ns_prop = (
+            "RestrictNamespaces=user mnt pid net"
+            if sandbox == "namespace" else "RestrictNamespaces=yes"
+        )
+        vfsd_props = (*_VIRTIOFSD_HARDENING, ns_prop)
+        started: list[str] = []
+        try:
+            for fs in mounts:
+                if fs.create:
+                    fs.host_dir.mkdir(parents=True, exist_ok=True)
+                argv = [
+                    vfsd, "--socket-path", str(fs.sock), "--shared-dir", str(fs.host_dir),
+                    "--cache", "auto",
+                    "--sandbox", sandbox,
+                ]
+                if fs.readonly_all:
+                    argv += ["--readonly"]
+                for rel in fs.readonly:
+                    argv += ["--readonly-path", rel]
+                for rel in fs.hidden:
+                    argv += ["--hidden-path", rel]
+                for nm in fs.readonly_names:
+                    argv += ["--readonly-name", nm]
+                self._launch(
+                    fs.unit,
+                    argv,
+                    description=f"ownenv-virtiofsd {spec.name}:{fs.tag}",
+                    properties=vfsd_props,
+                    clean_env=True,
+                )
+                started.append(fs.unit)
 
-        # CH connects as a vhost-user client at attach time, so wait for all sockets.
-        deadline = time.monotonic() + 30
-        for fs in mounts:
-            while not fs.sock.exists():
-                if time.monotonic() > deadline:
-                    raise VmmError(f"{spec.name}: virtiofsd for {fs.tag} did not listen within 30s")
-                time.sleep(0.1)
+            # CH connects as a vhost-user client at attach time, so wait for all sockets.
+            deadline = time.monotonic() + 30
+            for fs in mounts:
+                while not fs.sock.exists():
+                    state = self._systemctl("is-active", fs.unit).stdout.strip()
+                    if state in ("failed", "inactive", "deactivating"):
+                        jlog = subprocess.run(
+                            ["journalctl", "--user", "-u", fs.unit, "--no-pager", "-n", "15", "-o", "cat"],
+                            text=True, capture_output=True,
+                        ).stdout.strip()
+                        detail = f"\n{jlog}" if jlog else ""
+                        raise VmmError(f"{spec.name}: virtiofsd for {fs.tag} exited during startup ({state}){detail}")
+                    if time.monotonic() > deadline:
+                        raise VmmError(f"{spec.name}: virtiofsd for {fs.tag} did not listen within 30s")
+                    time.sleep(0.1)
+        except BaseException:
+            for unit in started:
+                self._stop_unit(unit)
+            raise
 
     def _ch_argv(self, spec: VmSpec) -> list[str]:
         name = spec.name

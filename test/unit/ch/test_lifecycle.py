@@ -236,14 +236,22 @@ def test_boot_launches_ch_with_hardening_and_clean_env(monkeypatch):
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
         monkeypatch.setattr(ch_mod.subprocess, "run", fake_run)
+        monkeypatch.setattr(ch_mod, "_virtiofsd_sandbox_mode", lambda vfsd: "namespace")
         ch.boot("chtest")
 
         assert len(launched) == 2
         vfsd_cmd, ch_cmd = launched
 
         assert "--expand-environment=no" in vfsd_cmd
-        assert "UMask=0077" not in vfsd_cmd
-        assert vfsd_cmd[vfsd_cmd.index("--") + 1] == "/usr/lib/ownenv/virtiofsd"
+        vfsd_props = [vfsd_cmd[i + 1] for i, tok in enumerate(vfsd_cmd) if tok == "-p"]
+        for expected in ch_mod._VIRTIOFSD_HARDENING:
+            assert expected in vfsd_props
+        assert "RestrictNamespaces=user mnt pid net" in vfsd_props
+        assert "UMask=0077" not in vfsd_props
+        vfsd_tail = vfsd_cmd[vfsd_cmd.index("--") + 1:]
+        assert Path(vfsd_tail[0]).name == "env" and vfsd_tail[1:3] == ["-i", "--"]
+        assert vfsd_tail[3] == "/usr/lib/ownenv/virtiofsd"
+        assert vfsd_tail[vfsd_tail.index("--sandbox") + 1] == "namespace"
 
         assert "--expand-environment=no" in ch_cmd
         props = [ch_cmd[i + 1] for i, tok in enumerate(ch_cmd) if tok == "-p"]
@@ -253,6 +261,93 @@ def test_boot_launches_ch_with_hardening_and_clean_env(monkeypatch):
         tail = ch_cmd[sep + 1:]
         assert Path(tail[0]).name == "env" and tail[1:3] == ["-i", "--"]
         assert tail[3] == "/usr/lib/ownenv/cloud-hypervisor"
+
+        # Fallback `--sandbox none` switches RestrictNamespaces to `yes`.
+        launched.clear()
+        monkeypatch.setattr(ch_mod, "_virtiofsd_sandbox_mode", lambda vfsd: "none")
+        ch.boot("chtest")
+        vfsd_cmd = launched[0]
+        vfsd_props = [vfsd_cmd[i + 1] for i, tok in enumerate(vfsd_cmd) if tok == "-p"]
+        assert "RestrictNamespaces=yes" in vfsd_props
+        vfsd_tail = vfsd_cmd[vfsd_cmd.index("--") + 1:]
+        assert vfsd_tail[vfsd_tail.index("--sandbox") + 1] == "none"
+
+        # Early virtiofsd exit fails fast (no 30s wait) and stops started units.
+        stopped: list[str] = []
+        monkeypatch.setattr(ch, "_stop_unit", lambda unit: stopped.append(unit))
+        monkeypatch.setattr(
+            ch, "_systemctl",
+            lambda *a, **kw: subprocess.CompletedProcess(a, 0, "failed\n" if a[:1] == ("is-active",) else "", ""),
+        )
+        monkeypatch.setattr(
+            ch_mod.subprocess, "run",
+            lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""),
+        )
+        from ownenv.vmm import VmmError
+        try:
+            ch.boot("chtest")
+        except VmmError as exc:
+            assert "exited during startup" in str(exc)
+        else:
+            raise AssertionError("boot() must fail fast when virtiofsd exits early")
+        assert len(stopped) == 1
+
+
+def test_virtiofsd_sandbox_mode_selection(monkeypatch, tmp_path):
+    from ownenv.vmm import ch as ch_mod
+
+    sysctl = tmp_path / "apparmor_restrict_unprivileged_userns"
+    clone_sysctl = tmp_path / "unprivileged_userns_clone"
+    max_sysctl = tmp_path / "max_user_namespaces"
+    container_flag = tmp_path / "container"
+    aa_link = tmp_path / "ownenv-virtiofsd"
+    aa_disable = tmp_path / "disable-ownenv-virtiofsd"
+    libdir = tmp_path / "libdir"
+    libdir.mkdir()
+    packaged = libdir / "virtiofsd"
+    packaged.write_bytes(b"")
+    symlink_to_pkg = tmp_path / "vfsd-link"
+    symlink_to_pkg.symlink_to(packaged)
+    checkout = tmp_path / "checkout" / "virtiofsd"
+    checkout.parent.mkdir()
+    checkout.write_bytes(b"")
+
+    monkeypatch.setattr(ch_mod, "_USERNS_RESTRICT_SYSCTL", sysctl)
+    monkeypatch.setattr(ch_mod, "_USERNS_CLONE_SYSCTL", clone_sysctl)
+    monkeypatch.setattr(ch_mod, "_MAX_USERNS_SYSCTL", max_sysctl)
+    monkeypatch.setattr(ch_mod, "_SYSTEMD_CONTAINER", container_flag)
+    monkeypatch.setattr(ch_mod, "_VIRTIOFSD_APPARMOR_LINK", aa_link)
+    monkeypatch.setattr(ch_mod, "_VIRTIOFSD_APPARMOR_DISABLE", aa_disable)
+    monkeypatch.setattr(ch_mod, "LIBDIR", libdir)
+    monkeypatch.setattr(ch_mod.shutil, "which", lambda name, **kw: "/usr/sbin/apparmor_parser")
+
+    # Kernel userns disabled -> always none.
+    clone_sysctl.write_text("0\n")
+    assert ch_mod._virtiofsd_sandbox_mode(str(packaged)) == "none"
+    clone_sysctl.unlink()
+    max_sysctl.write_text("0\n")
+    assert ch_mod._virtiofsd_sandbox_mode(str(packaged)) == "none"
+    max_sysctl.unlink()
+
+    # Sysctl absent or 0 -> namespace always allowed.
+    assert ch_mod._virtiofsd_sandbox_mode(str(checkout)) == "namespace"
+    sysctl.write_text("0\n")
+    assert ch_mod._virtiofsd_sandbox_mode(str(checkout)) == "namespace"
+
+    # Sysctl == 1 -> namespace only when packaged binary has an enabled AppArmor link.
+    sysctl.write_text("1\n")
+    assert ch_mod._virtiofsd_sandbox_mode(str(packaged)) == "none"
+    aa_link.write_text("profile\n")
+    assert ch_mod._virtiofsd_sandbox_mode(str(packaged)) == "namespace"
+    assert ch_mod._virtiofsd_sandbox_mode(str(symlink_to_pkg)) == "namespace"
+    assert ch_mod._virtiofsd_sandbox_mode(str(checkout)) == "none"
+
+    # Container marker or dangling disable symlink -> none.
+    container_flag.write_text("lxc\n")
+    assert ch_mod._virtiofsd_sandbox_mode(str(packaged)) == "none"
+    container_flag.unlink()
+    aa_disable.symlink_to(tmp_path / "nonexistent-target")
+    assert ch_mod._virtiofsd_sandbox_mode(str(packaged)) == "none"
 
 
 def test_cloudhv_firmware_pairs_with_packaged_ch(monkeypatch, tmp_path):

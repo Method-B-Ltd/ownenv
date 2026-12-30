@@ -1,0 +1,88 @@
+# AppArmor profile for /usr/lib/ownenv/virtiofsd. Loaded by default on package
+# install; disable by symlinking /etc/apparmor.d/ownenv-virtiofsd into
+# /etc/apparmor.d/disable/.
+#
+# Grants `userns,` so virtiofsd can enter its default `--sandbox namespace`
+# (private user, mount, PID, and network namespaces, pivot_root'd into the
+# single shared directory with the old host root detached) even when Ubuntu's
+# kernel.apparmor_restrict_unprivileged_userns=1 is enabled.
+
+abi <abi/4.0>,
+include <tunables/global>
+
+profile ownenv-virtiofsd /usr/lib/ownenv/virtiofsd flags=(attach_disconnected) {
+  include <abstractions/base>
+
+  # Allow unprivileged user+mount+PID+net namespace setup (`--sandbox namespace`).
+  userns,
+  capability sys_admin,
+
+  mount options=(rw, rslave) -> /,
+  mount fstype=proc options=(rw, nosuid, nodev, noexec, relatime) proc -> /proc/,
+  mount options=(rw, bind) @{PROC}/@{pid}/fd/ -> /proc/,
+  mount options=(rw, move) -> /**,
+  pivot_root,
+  umount /,
+
+  # No IP networking (inet/inet6) at all; virtiofsd is a vhost-user server
+  # (never a Unix client), with abstract and autobound Unix sockets denied.
+  unix (send, receive) type=stream addr=none,
+  deny unix (bind) addr=auto,
+  deny unix (bind, listen, accept, connect, send, receive) addr=@**,
+  deny unix (connect, send, receive) peer=(addr=@**),
+
+  signal (receive) peer=unconfined,
+  signal (send, receive) peer=ownenv-virtiofsd,
+  signal (send, receive) peer="ownenv-virtiofsd//&unconfined",
+
+  # Daemon binary; intentionally no exec rules.
+  /usr/lib/ownenv/virtiofsd mr,
+
+  # Explicit denies (`rwkl` including hardlinks) for sensitive host paths,
+  # session control sockets, and cross-process /proc entries — enforced pre-
+  # pivot_root and under `--sandbox none`.
+  deny /dev/kvm rwkl,
+  deny /run/user/*/ownenv{,/**} rwkl,
+  deny /run/user/*/ownenv-ch/*/{api.sock,api.sock.lock,vsock,vsock_*,serial.log} rwkl,
+  deny /run/user/*/{bus,systemd,gnupg,keyring,gcr,openssh_agent,ssh-agent*}{,/**} rwkl,
+  deny @{HOME}/.local/share/ownenv/{ch,ca}{,/**} rwkl,
+  deny @{HOME}/.local/state/ownenv{,/**} rwkl,
+  deny @{HOME}/.config/ownenv{,/**} rwkl,
+  deny @{HOME}/{.ssh,.gnupg,.aws}{,/**} rwkl,
+  deny @{PROC}/@{pid}/{environ,cmdline,mem,exe} rwkl,
+  deny @{PROC}/@{pid}/{cwd,root,task,attr}{,/**} rwkl,
+
+  # Block both target-side and source-side `move_mount` on sensitive subtrees
+  # and ancestor/system directories so pivot_root cannot relocate a parent
+  # directory (e.g. $HOME or ownenv-ch/) to `/` and bypass the path denies.
+  deny mount -> /run/user/*/ownenv{,/**},
+  deny mount /run/user/*/ownenv{,/**} -> /**,
+  deny mount -> /run/user/*/ownenv-ch{,/**},
+  deny mount /run/user/*/ownenv-ch{,/**} -> /**,
+  deny mount -> /run/user/*/{bus,systemd,gnupg,keyring,gcr,openssh_agent,ssh-agent*}{,/**},
+  deny mount /run/user/*/{bus,systemd,gnupg,keyring,gcr,openssh_agent,ssh-agent*}{,/**} -> /**,
+  deny mount -> @{HOME}/.local/share/ownenv/{ch,ca}{,/**},
+  deny mount @{HOME}/.local/share/ownenv/{ch,ca}{,/**} -> /**,
+  deny mount -> @{HOME}/.local/state/ownenv{,/**},
+  deny mount @{HOME}/.local/state/ownenv{,/**} -> /**,
+  deny mount -> @{HOME}/.config/ownenv{,/**},
+  deny mount @{HOME}/.config/ownenv{,/**} -> /**,
+  deny mount -> @{HOME}/{.ssh,.gnupg,.aws}{,/**},
+  deny mount @{HOME}/{.ssh,.gnupg,.aws}{,/**} -> /**,
+
+  deny mount options=(rw, move) -> /{,home/,root/,dev/,proc/,sys/,run/,run/user/,run/user/*/},
+  deny mount options=(rw, move) -> @{HOME}/{,.config/,.local/,.local/share/,.local/share/ownenv/},
+  deny pivot_root /{,home/,root/,dev/,proc/,sys/,run/,run/user/,run/user/*/},
+  deny pivot_root @{HOME}/{,.config/,.local/,.local/share/,.local/share/ownenv/},
+
+  # Shared workspace, state/cache, read-only reference trees, vhost-user
+  # sockets, and /proc/self userns setup (seen at host paths before pivot_root
+  # and at `/**` inside the pivot_root'd mount namespace). `rk` allows shared
+  # locks on non-owner read-only references; intentionally no `m` or `x`.
+  / r,
+  /** rk,
+  owner /** rwkl,
+
+  # Local site overrides go here.
+  include if exists <local/ownenv-virtiofsd>
+}
