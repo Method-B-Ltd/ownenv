@@ -257,6 +257,7 @@ def test_boot_launches_ch_with_hardening_and_clean_env(monkeypatch):
         props = [ch_cmd[i + 1] for i, tok in enumerate(ch_cmd) if tok == "-p"]
         for expected in ch_mod._CH_HARDENING:
             assert expected in props
+        assert "StandardOutput=journal" in props and "StandardError=journal" in props
         sep = ch_cmd.index("--")
         tail = ch_cmd[sep + 1:]
         assert Path(tail[0]).name == "env" and tail[1:3] == ["-i", "--"]
@@ -416,3 +417,69 @@ def test_ch_argv_enables_landlock_with_resolved_backing_file_rule(monkeypatch, t
     argv_no_ll = ch._ch_argv(spec)
     assert "--landlock" not in argv_no_ll
     assert "--landlock-rules" not in argv_no_ll
+
+    # Serial output goes to stdout/journald (`--serial tty`), never a tmpfs file.
+    assert argv[argv.index("--serial") + 1] == "tty"
+
+
+def test_serial_tail_reads_sanitises_and_scopes_vm_unit_journal(monkeypatch):
+    from ownenv.vmm import ch as ch_mod
+
+    ch = ch_mod.CloudHypervisor()
+    seen: list[tuple[list[str], dict]] = []
+    sc_calls: list[tuple[tuple, dict]] = []
+
+    def fake_sc(*a, **kw):
+        sc_calls.append((a, kw))
+        return subprocess.CompletedProcess(a, 0, stdout="deadbeef" * 4 + "\n", stderr="")
+
+    monkeypatch.setattr(ch, "_systemctl", fake_sc)
+
+    def fake_run(cmd, **kw):
+        seen.append((list(cmd), dict(kw)))
+        return subprocess.CompletedProcess(
+            cmd, 0,
+            stdout="old\nok\n\x1b]52;c;evil\x07\n" + "\x1b" * 200 + "\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(ch_mod.subprocess, "run", fake_run)
+    tail = ch._serial_tail("demo", lines=3)
+    assert sc_calls[0][1].get("timeout") == 5
+    inv = "deadbeef" * 4
+    assert seen[0][0] == [
+        "journalctl", "--user", "-u", "ownenv-chvm-demo",
+        "--no-pager", "-n", "3", "-o", "cat",
+        f"_SYSTEMD_INVOCATION_ID={inv}", "+", f"USER_INVOCATION_ID={inv}",
+    ]
+    assert seen[0][1].get("errors") == "replace"
+    tail_lines = tail.splitlines()
+    # Slicing keeps only the last `lines` lines (`old` dropped).
+    assert len(tail_lines) == 3
+    assert tail_lines[0] == "  vm log: ok"
+    assert "\\x1b]52;c;evil\\x07" in tail_lines[1] and "\x1b" not in tail_lines[1]
+    assert tail_lines[2].endswith("...") and len(tail_lines[2]) == len("  vm log: ") + 512
+    assert ch._serial_tail("demo", lines=0) == "(no VM journal output)"
+
+    # Missing, all-zero, malformed, failed, or OSError _systemctl omits InvocationID cleanly.
+    for bad_sc in (
+        lambda *a, **kw: subprocess.CompletedProcess(a, 0, stdout="\n", stderr=""),
+        lambda *a, **kw: subprocess.CompletedProcess(a, 0, stdout="0" * 32 + "\n", stderr=""),
+        lambda *a, **kw: subprocess.CompletedProcess(a, 0, stdout="not-hex\n", stderr=""),
+        lambda *a, **kw: subprocess.CompletedProcess(a, 124, stdout=inv + "\n", stderr=""),
+        lambda *a, **kw: (_ for _ in ()).throw(OSError("no systemctl")),
+    ):
+        seen.clear()
+        monkeypatch.setattr(ch, "_systemctl", bad_sc)
+        ch._serial_tail("demo", lines=5)
+        assert "_SYSTEMD_INVOCATION_ID=" not in " ".join(seen[0][0])
+
+    # Non-zero exit, empty output, TimeoutExpired, and OSError all degrade cleanly.
+    for fake in (
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, stdout="err\n", stderr=""),
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
+        lambda cmd, **kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(cmd, 5)),
+        lambda cmd, **kw: (_ for _ in ()).throw(OSError("no journalctl")),
+    ):
+        monkeypatch.setattr(ch_mod.subprocess, "run", fake)
+        assert ch._serial_tail("demo") == "(no VM journal output)"

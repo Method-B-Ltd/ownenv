@@ -20,8 +20,9 @@ share/            mitmproxy addons, `ownenv-cache`, `ownenv-proxy`, guest units,
 
 Each VM keeps its ephemeral sockets in `$XDG_RUNTIME_DIR/ownenv-ch/<name>/`
 (mode `0700`): `vsock` (Cloud Hypervisor hybrid-vsock socket), `api.sock`,
-`serial.log`, and `fs-*.sock` for `virtiofsd`. DAC on that directory is the
-access control boundary for the guest agent and hybrid-vsock channels.
+and `fs-*.sock` for `virtiofsd` (VM serial output goes to the unit's systemd
+journal). DAC on that directory is the access control boundary for the guest
+agent and hybrid-vsock channels.
 
 Persistent state lives in `$XDG_DATA_HOME/ownenv/ch/state/<name>/` (mode
 `0700`): `overlay.qcow2` (sparse copy-on-write overlay backed onto a read-only

@@ -326,6 +326,17 @@ def decision_log(name: str) -> Path:
     return LOG_DIR / f"{name}.log"
 
 
+def _read_decision_lines(path: Path) -> list[str]:
+    """Read rotated (`.1`) and active decision log lines, tolerating concurrent rotation."""
+    lines: list[str] = []
+    for p in (Path(f"{path}.1"), path):
+        try:
+            lines.extend(p.read_text(errors="replace").split("\n"))
+        except OSError:
+            continue
+    return lines
+
+
 def printable(text: str) -> str:
     """Escape everything outside printable ASCII before printing log lines."""
     return "".join(
@@ -453,10 +464,10 @@ def muted(host: str, patterns: set[str]) -> bool:
 
 def print_report(name: str) -> None:
     """Print per-host allow/deny counts and recent unmuted denials for a session."""
-    log = decision_log(name)
-    if not log.exists():
+    raw = _read_decision_lines(decision_log(name))
+    if not raw:
         return
-    lines = [printable(l) for l in log.read_text(errors="replace").split("\n")]
+    lines = [printable(l) for l in raw]
     rows = [r for l in lines if l.strip() and len(r := l.split(" ", 3)) >= 3]
     if not rows:
         return
@@ -587,10 +598,11 @@ class Egress:
     exposed: list[int] = field(default_factory=list)
 
     def denials(self, limit: int = 20) -> list[str]:
-        if not self.log.exists():
-            return []
-        lines = (printable(l) for l in self.log.read_text(errors="replace").split("\n"))
-        return [l for l in lines if " DENY " in l][-limit:]
+        return [
+            printable(l)
+            for l in _read_decision_lines(self.log)
+            if " DENY " in l
+        ][-limit:]
 
 
 def _loopback_listener_uid(port: int) -> int | None:
@@ -603,7 +615,7 @@ def _loopback_listener_uid(port: int) -> int | None:
 
 
 def _load_line(decisions: Path, launch: str) -> str | None:
-    for line in decisions.read_text(errors="replace").splitlines():
+    for line in _read_decision_lines(decisions):
         if f" LOAD {launch} " in line:
             return line
     return None
@@ -631,6 +643,7 @@ def egress(
     allow_file = live_allowlist(name)
     write_allowlist(name, extra_allow or [], extra_text=extra_allow_text)
     decisions = decision_log(name)
+    Path(f"{decisions}.1").unlink(missing_ok=True)
     decisions.write_text("")
 
     mitm_port = _free_loopback_port()

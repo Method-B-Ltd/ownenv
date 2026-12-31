@@ -9,7 +9,7 @@ nested-KVM Ubuntu 26.04 VM and verifies:
     `ownenv-cloud-hypervisor (enforce)` with an empty environment.
   - KVM boot of `CLOUDHV.fd` with backing qcow2 base + writable overlay + RO
     seed disk + `virtiofsd` (`shared=on`) + hybrid `vsock` + `api.sock` +
-    `serial.log` succeeds with zero AppArmor denials.
+    `--serial tty` (journald) succeeds with zero AppArmor denials.
   - REST API (`vmm.ping`, `vm.info`, balloon `vm.resize`, `vm.balloon-stats`,
     `vm.power-button`) and `vsock` connect work cleanly.
   - Negative confinement checks confirm that Landlock isolates sibling VMs'
@@ -205,11 +205,11 @@ def test_cloud_hypervisor_runs_confined_under_apparmor_and_landlock() -> None:
             prop_flags = " ".join(f"-p {shlex.quote(p)}" for p in _CH_HARDENING)
             api_sock = f"{guest_rundir}/api.sock"
             vsock_sock = f"{guest_rundir}/vsock"
-            serial_log = f"{guest_rundir}/serial.log"
             sh(
                 vm, VM_NAME,
                 f"{setpriv_prefix()} env {user_env} systemd-run --user --unit=inner-ch "
-                f"--service-type=simple --expand-environment=no {prop_flags} -- "
+                f"--service-type=simple --expand-environment=no {prop_flags} "
+                f"-p StandardOutput=journal -p StandardError=journal -- "
                 f"/usr/bin/env -i -- /usr/lib/ownenv/cloud-hypervisor "
                 f"--kernel /usr/lib/ownenv/CLOUDHV.fd "
                 f"--disk path={guest_overlay},backing_files=on,image_type=qcow2 "
@@ -217,7 +217,7 @@ def test_cloud_hypervisor_runs_confined_under_apparmor_and_landlock() -> None:
                 f"--cpus boot=1 --memory size=256M,shared=on "
                 f"--balloon size=0,free_page_reporting=on,deflate_on_oom=on "
                 f"--vsock cid=3,socket={vsock_sock} "
-                f"--serial file={serial_log} --console off "
+                f"--serial tty --console off "
                 f"--api-socket path={api_sock} "
                 f"--fs tag=ws-test,socket={fs_sock} "
                 f"--landlock --landlock-rules path={guest_base},access=r",
@@ -271,12 +271,27 @@ def test_cloud_hypervisor_runs_confined_under_apparmor_and_landlock() -> None:
                 f"s.settimeout(2); s.connect({vsock_sock!r}); s.sendall(b'CONNECT 1234\\n'); s.close()\"",
             )
 
-            deadline = time.monotonic() + 5.0
+            # Verify UEFI serial output reaches the VM unit's journal (scoped by
+            # InvocationID, matching _serial_tail(), with no tmpfs serial.log).
+            inv_id = sh(
+                vm, VM_NAME,
+                f"{setpriv_prefix()} env {user_env} systemctl --user show -p InvocationID --value inner-ch",
+            ).stdout.strip()
+            assert len(inv_id) == 32 and inv_id.strip("0"), f"unexpected InvocationID: {inv_id!r}"
+            deadline = time.monotonic() + 15.0
+            ch_jlog = ""
             while time.monotonic() < deadline:
-                if sh(vm, VM_NAME, f"[ -s {serial_log} ]", check=False).returncode == 0:
+                ch_jlog = sh(
+                    vm, VM_NAME,
+                    f"{setpriv_prefix()} env {user_env} journalctl --user -u inner-ch --no-pager -o cat "
+                    f"_SYSTEMD_INVOCATION_ID={inv_id} + USER_INVOCATION_ID={inv_id}",
+                    check=False,
+                ).stdout
+                if "BdsDxe" in ch_jlog or "UEFI" in ch_jlog:
                     break
                 time.sleep(0.2)
-            assert sh(vm, VM_NAME, f"[ -s {serial_log} ]", check=False).returncode == 0, "serial.log stayed empty"
+            assert "BdsDxe" in ch_jlog or "UEFI" in ch_jlog, f"no UEFI serial output in journal:\n{ch_jlog}"
+            assert sh(vm, VM_NAME, f"[ ! -e {guest_rundir}/serial.log ]", check=False).returncode == 0
 
             # Positive workload must produce zero AppArmor denials before negative probes run.
             denials = _ch_apparmor_denials(vm, VM_NAME)

@@ -1,5 +1,6 @@
 """Allowlist parsing, muting, and the egress report `ownenv status` prints."""
 
+import os
 import shutil
 import stat
 import subprocess
@@ -61,6 +62,121 @@ def test_print_report(capsys):
     assert "t.noisy.org  (muted)" in out
     denials = out.split("recent denials:")[1]
     assert "evil.example.com /\\x1b[2J" in denials and "noisy" not in denials
+
+
+def test_allowlist_decision_log_rotates_and_bounds_size(tmp_path, monkeypatch, capsys):
+    import mitmstub
+
+    mod = mitmstub.load("allowlist")
+    allow = tmp_path / "allow.list"
+    allow.write_text("pypi.org\n")
+    config.LOG_DIR.mkdir(parents=True, exist_ok=True)
+    log_file = egress.decision_log("demo")
+    rot_file = Path(f"{log_file}.1")
+    log_file.write_text("")
+    rot_file.unlink(missing_ok=True)
+
+    monkeypatch.setenv("OWNENV_ALLOWLIST", str(allow))
+    monkeypatch.setenv("OWNENV_LOG", str(log_file))
+    monkeypatch.setenv("OWNENV_LAUNCH", "abc123")
+    monkeypatch.setenv("OWNENV_CACHE", "127.0.0.1:3129")
+    monkeypatch.delenv("OWNENV_UPSTREAM", raising=False)
+
+    addon = mod.Allowlist()
+    addon.MAX_LOG_BYTES = 500
+    addon.MAX_LOG_LINE_CHARS = 140
+    addon.load(None)
+
+    # Oversized host and detail (with control chars) are truncated to MAX_LOG_LINE_CHARS.
+    addon._record("DENY", "h" * 500 + ".example.com", "/" + "\x1b" * 10 + "a" * 500)
+    lines = log_file.read_text().splitlines()
+    assert len(lines) == 2
+    assert len(lines[1]) == 140 and lines[1].endswith("...")
+
+    # Flooding across multiple rotations keeps both active + .1 bounded while
+    # retaining the newest entries and preserving LOAD on line 1 of the active log.
+    for i in range(40):
+        addon._record("CACHE", "pypi.org", f"ownenv;hit size=1000 /pkg-{i}")
+        addon._record("DENY", f"spam{i}.example.com", "/path")
+    addon._record("DENY", "latest.example.com", "/newest")
+
+    assert rot_file.exists() and log_file.exists()
+    assert log_file.stat().st_size <= 500 and rot_file.stat().st_size <= 500
+    active_text = log_file.read_text()
+    assert " LOAD abc123 " in active_text.splitlines()[0]
+    assert "latest.example.com" in active_text
+    # Earliest flooded entries were evicted after rotating more than once.
+    assert "spam0.example.com" not in active_text and "spam0.example.com" not in rot_file.read_text()
+
+    # Verify .1-only entries are read across cache.usage, session_state, print_report, and Egress.denials.
+    rot_file.write_text(
+        "2026-11-16T10:00:00 LOAD abc123 mitmproxy 12.3.1; 1 allowed patterns; cache 127.0.0.1:3129\n"
+        "2026-11-16T10:00:01 CACHE pypi.org ownenv;hit size=2000 /old\n"
+        "2026-11-16T10:00:02 CACHE-ERROR pypi.org squid down\n"
+        "2026-11-16T10:00:03 DENY rotated-only.example.com /from-rot\n"
+    )
+    log_file.write_text(
+        "2026-11-16T10:00:00 LOAD abc123 mitmproxy 12.3.1; 1 allowed patterns; cache 127.0.0.1:3129\n"
+        "2026-11-16T10:00:05 CACHE pypi.org ownenv;hit size=3000 /new\n"
+        "2026-11-16T10:00:06 DENY active-only.example.com /from-active\n"
+    )
+    u = cache.usage([log_file])
+    assert u.hits == 2 and u.hit_bytes == 5000 and u.errors == 1
+    assert "1 failed" in cache.session_state(log_file) and "fetched fine since 10:00:05" in cache.session_state(log_file)
+    egress.print_report("demo")
+    out = capsys.readouterr().out
+    assert "rotated-only.example.com" in out and "active-only.example.com" in out
+    eg = egress.Egress(mitm=None, listener=None, port=0, log=log_file)
+    denial_lines = eg.denials()
+    assert any("rotated-only.example.com" in l for l in denial_lines)
+    assert any("active-only.example.com" in l for l in denial_lines)
+
+    # Partial rotation failure (replace succeeds, open("w") fails) resets _log_bytes
+    # so the next write does not wipe .1.
+    saved_rot = "sentinel-in-rot\n"
+    log_file.write_text(saved_rot)
+    addon._log_bytes = addon.MAX_LOG_BYTES
+    real_open = open
+    fail_once = [True]
+
+    def flaky_open(path, mode="r", *a, **kw):
+        if str(path) == str(log_file) and mode == "w" and fail_once[0]:
+            fail_once[0] = False
+            raise OSError("ENOSPC")
+        return real_open(path, mode, *a, **kw)
+
+    monkeypatch.setattr("builtins.open", flaky_open)
+    addon._record("DENY", "dropped-enospc.example.com", "/x")
+    assert rot_file.read_text() == saved_rot
+    assert addon._log_bytes == 0
+    addon._record("DENY", "recovered.example.com", "/ok")
+    assert rot_file.read_text() == saved_rot and "recovered.example.com" in log_file.read_text()
+
+    # PermissionError on os.replace latches _rotation_denied so rotation is not retried.
+    real_replace = os.replace
+    replace_calls = 0
+
+    def deny_replace(*a):
+        nonlocal replace_calls
+        replace_calls += 1
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(mod.os, "replace", deny_replace)
+    addon._log_bytes = addon.MAX_LOG_BYTES
+    addon._record("DENY", "fallback1.example.com", "/kept")
+    addon._record("DENY", "fallback2.example.com", "/kept")
+    assert replace_calls == 1
+    assert "fallback1.example.com" in log_file.read_text()
+    assert "fallback2.example.com" in log_file.read_text()
+
+    # Pre-existing bytes are seeded on load(), and oversized pre-existing logs rotate cleanly without duplicating LOAD.
+    monkeypatch.setattr(mod.os, "replace", real_replace)
+    log_file.write_text("x" * 600 + "\n")
+    addon2 = mod.Allowlist()
+    addon2.MAX_LOG_BYTES = 500
+    addon2.load(None)
+    assert addon2._log_bytes == log_file.stat().st_size
+    assert log_file.read_text().count(" LOAD ") == 1 and rot_file.read_text().startswith("xxx")
 
 
 def test_list_shows_projects_that_cannot_load(roots, capsys, monkeypatch):
@@ -352,13 +468,17 @@ def test_egress_expose_secret_file_mode_and_cleanup(monkeypatch, tmp_path):
         return _FakeUnit()
 
     monkeypatch.setattr(egress, "_start_vsock", fake_start_vsock)
+    stale_rot = Path(f"{egress.decision_log('demo')}.1")
+    config.LOG_DIR.mkdir(parents=True, exist_ok=True)
+    stale_rot.write_text("stale\n")
     try:
         with egress.egress(
             name="demo", vsock_port=1100001, vsock_socket=str(tmp_path / "vsock"),
             services=[], expose=[8000], expose_secret=secret_hex, settings=config.Settings(),
         ):
-            # Secret file is unlinked immediately after startup, not left on tmpfs.
+            # Secret file and stale rotated log are removed on startup.
             assert not seen["secret_file"].exists()
+            assert not stale_rot.exists()
         assert seen["mode"] == 0o600
         assert seen["content"] == secret_hex
         assert secret_hex not in " ".join(seen["argv"])

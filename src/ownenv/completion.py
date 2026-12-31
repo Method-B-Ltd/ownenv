@@ -334,8 +334,9 @@ _ownenv_denied_hosts() {{
     local dir="${{XDG_STATE_HOME:-$HOME/.local/state}}/ownenv/log"
     local -A seen=()
     local f _ts verdict host _rest
-    for f in "$dir"/*.log; do
+    for f in "$dir"/*.log.1 "$dir"/*.log; do
         [[ -f "$f" ]] || continue
+        case "$f" in *.listener.log|*.listener.log.1) continue ;; esac
         while read -r _ts verdict host _rest; do
             [[ "$verdict" == "DENY" && -n "$host" && "$host" != "-" ]] || continue
             if [[ -z "${{seen[$host]+x}}" ]]; then

@@ -56,9 +56,10 @@ profile ownenv-mitmdump /usr/lib/ownenv-mitmproxy/bin/mitmdump flags=(attach_dis
   owner @{HOME}/.local/state/ownenv/log/*.allow.list r,
   owner @{HOME}/.local/state/ownenv/log/*.addon.*.py r,
   owner @{HOME}/.local/state/ownenv/log/*.cache_route.*.py r,
-  owner @{HOME}/.local/state/ownenv/log/*.log a,
+  owner @{HOME}/.local/state/ownenv/log/*.log rw,
+  owner @{HOME}/.local/state/ownenv/log/*.log.1 w,
   deny owner @{HOME}/.local/state/ownenv/log/ r,
-  deny owner @{HOME}/.local/state/ownenv/log/*.listener.log w,
+  deny owner @{HOME}/.local/state/ownenv/log/*.listener.log{,.1} rw,
   deny owner @{HOME}/.local/state/ownenv/log/__pycache__/{,**} w,
 
   # Custom XDG_DATA_HOME / XDG_STATE_HOME overrides go here.

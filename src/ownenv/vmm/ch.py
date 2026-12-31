@@ -2,7 +2,8 @@
 
 Each VM has:
 - Runtime dir `$XDG_RUNTIME_DIR/ownenv-ch/<name>` (0700): `vsock`, `api.sock`,
-  `serial.log`, and `fs-*.sock` sockets for virtiofsd.
+  and `fs-*.sock` sockets for virtiofsd (serial output goes to the VM unit's
+  systemd journal rather than an unbounded file on tmpfs).
 - State dir `$XDG_DATA_HOME/ownenv/ch/state/<name>` (0700): `overlay.qcow2`
   backed onto the template's read-only base image, and `spec.json` (kept on
   persistent disk so `reset` / `boot` work after a host reboot).
@@ -396,9 +397,6 @@ class CloudHypervisor:
     def _api(self, name: str) -> Path:
         return self._rundir(name) / "api.sock"
 
-    def _serial(self, name: str) -> Path:
-        return self._rundir(name) / "serial.log"
-
     def _fs_sock(self, name: str, mount: WorkspaceMount) -> Path:
         return self._rundir(name) / f"fs-{mount.name}.sock"
 
@@ -458,6 +456,8 @@ class CloudHypervisor:
         cmd += [
             "-p", "KillMode=mixed",
             "-p", f"TimeoutStopSec={self.UNIT_STOP_TIMEOUT_S}",
+            "-p", "StandardOutput=journal",
+            "-p", "StandardError=journal",
             "--", *launch_argv,
         ]
         r = subprocess.run(cmd, text=True, capture_output=True)
@@ -712,7 +712,7 @@ class CloudHypervisor:
             "--memory", f"size={mem}",
             "--balloon", f"size={spec.balloon},free_page_reporting=on,deflate_on_oom=on",
             "--vsock", f"cid={spec.cid},socket={self._vsock(name)}",
-            "--serial", f"file={self._serial(name)}",
+            "--serial", "tty",
             "--console", "off",
             "--api-socket", f"path={self._api(name)}",
         ]
@@ -740,11 +740,43 @@ class CloudHypervisor:
             time.sleep(0.1)
 
     def _serial_tail(self, name: str, lines: int = 20) -> str:
+        if lines <= 0:
+            return "(no VM journal output)"
+        unit = self._vm_unit(name)
+        cmd = ["journalctl", "--user", "-u", unit, "--no-pager", "-n", str(lines), "-o", "cat"]
         try:
-            text = self._serial(name).read_text(errors="replace").splitlines()
+            inv_r = self._systemctl("show", unit, "-p", "InvocationID", "--value", timeout=5)
         except OSError:
-            return "(no serial log)"
-        return "  serial: " + "\n  serial: ".join(text[-lines:])
+            inv_r = None
+        if inv_r is not None and inv_r.returncode == 0:
+            inv = inv_r.stdout.strip()
+            if re.fullmatch(r"[0-9a-fA-F]{32}", inv) and inv.strip("0"):
+                # Match both unit stdout/stderr (_SYSTEMD_INVOCATION_ID) and
+                # systemd --user manager messages such as 203/EXEC / OOM kills
+                # (USER_INVOCATION_ID).
+                cmd += [f"_SYSTEMD_INVOCATION_ID={inv}", "+", f"USER_INVOCATION_ID={inv}"]
+        try:
+            r = subprocess.run(
+                cmd, text=True, encoding="utf-8", errors="replace",
+                capture_output=True, timeout=5,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return "(no VM journal output)"
+        if r.returncode != 0:
+            return "(no VM journal output)"
+        text = r.stdout.splitlines()
+        if not text:
+            return "(no VM journal output)"
+        safe: list[str] = []
+        for raw in text[-lines:]:
+            clean = "".join(
+                c if " " <= c <= "~" else c.encode("unicode_escape").decode("ascii")
+                for c in raw[:513]
+            )
+            if len(clean) > 512:
+                clean = clean[:509] + "..."
+            safe.append(clean)
+        return "  vm log: " + "\n  vm log: ".join(safe)
 
     def stop(self, name: str, grace: int = 20) -> None:
         spec = self._specs.get(name) or self._load_spec(name)

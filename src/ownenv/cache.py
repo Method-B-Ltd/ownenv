@@ -225,26 +225,27 @@ def classify(status: str) -> str:
 
 def usage(logs: list[Path]) -> Usage:
     u = Usage()
-    for log in logs:
-        try:
-            lines = log.read_text(errors="replace").split("\n")
-        except OSError:
-            continue
-        for line in lines:
-            f = line.split(" ")
-            if len(f) < 4:
+    for base in logs:
+        for log in (Path(f"{base}.1"), base):
+            try:
+                lines = log.read_text(errors="replace").split("\n")
+            except OSError:
                 continue
-            if f[1] == "CACHE":
-                kind = classify(f[3])
-                field = {"hit": "hits", "revalidated": "revalidated", "miss": "misses"}.get(kind, "other")
-                setattr(u, field, getattr(u, field) + 1)
-                size = next((x[5:] for x in f if x.startswith("size=")), "")
-                if kind == "hit" and size.isdigit():
-                    u.hit_bytes += int(size)
-            elif f[1] == "CACHE-SKIP":
-                u.skipped += 1
-            elif f[1] == "CACHE-ERROR":
-                u.errors += 1
+            for line in lines:
+                f = line.split(" ")
+                if len(f) < 4:
+                    continue
+                if f[1] == "CACHE":
+                    kind = classify(f[3])
+                    field = {"hit": "hits", "revalidated": "revalidated", "miss": "misses"}.get(kind, "other")
+                    setattr(u, field, getattr(u, field) + 1)
+                    size = next((x[5:] for x in f if x.startswith("size=")), "")
+                    if kind == "hit" and size.isdigit():
+                        u.hit_bytes += int(size)
+                elif f[1] == "CACHE-SKIP":
+                    u.skipped += 1
+                elif f[1] == "CACHE-ERROR":
+                    u.errors += 1
     return u
 
 
@@ -254,9 +255,13 @@ def session_logs() -> list[Path]:
 
 def session_state(decisions: Path) -> str:
     """Summarise cache routing status and any errors from a session decision log."""
-    try:
-        lines = decisions.read_text(errors="replace").split("\n")
-    except OSError:
+    lines: list[str] = []
+    for log in (Path(f"{decisions}.1"), decisions):
+        try:
+            lines.extend(log.read_text(errors="replace").split("\n"))
+        except OSError:
+            continue
+    if not lines:
         return "no session log"
     load = next((l for l in lines if " LOAD " in l), None)
     if load is None:

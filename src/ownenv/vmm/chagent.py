@@ -181,5 +181,5 @@ def wait_ready(sockpath: str, port: int = AGENT_PORT, timeout: int = 90) -> Agen
         time.sleep(1)
     raise AgentError(
         f"guest agent on vsock {port} ({sockpath}) did not answer within {timeout}s; "
-        f"check the VM's serial log"
+        f"check the VM's journal"
     )

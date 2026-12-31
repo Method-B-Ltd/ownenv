@@ -441,6 +441,9 @@ def test_mitm_postrm_and_packaging_wiring():
     profile = (MITM_DEBIAN / "apparmor-ownenv-mitmdump").read_text()
     assert "profile ownenv-mitmdump /usr/lib/ownenv-mitmproxy/bin/mitmdump" in profile
     assert "network unix" not in profile
+    assert "/.local/state/ownenv/log/*.log rw," in profile
+    assert "/.local/state/ownenv/log/*.log.1 w," in profile
+    assert "deny owner @{HOME}/.local/state/ownenv/log/*.listener.log{,.1} rw," in profile
     for line in profile.splitlines():
         stripped = line.split("#", 1)[0].strip()
         assert not re.search(r"\b[rmwkal]*[iIpPuUcC]+[xX]\b", stripped), (
@@ -685,6 +688,7 @@ def test_ch_postrm_and_packaging_wiring():
     assert "network unix" not in profile
     assert "addr=@**," in profile
     assert "peer=(addr=@**)," in profile
+    assert "serial.log" not in profile
     assert "@{PROC}/@{pid}/task/**" not in profile
     for line in profile.splitlines():
         stripped = line.split("#", 1)[0].strip()

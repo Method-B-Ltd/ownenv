@@ -38,8 +38,8 @@ profile ownenv-cloud-hypervisor /usr/lib/ownenv/cloud-hypervisor flags=(attach_d
   owner @{HOME}/.local/share/ownenv/ch/base/*/base.qcow2 rk,
   owner @{HOME}/.local/share/ownenv/ch/state/*/overlay.qcow2 rwk,
 
-  # Per-VM runtime sockets (api.sock, vsock, vsock_*, fs-*.sock) and serial.log.
-  owner /run/user/*/ownenv-ch/*/{api.sock,vsock,vsock_*,fs-*.sock,serial.log} rw,
+  # Per-VM runtime sockets (api.sock, vsock, vsock_*, fs-*.sock).
+  owner /run/user/*/ownenv-ch/*/{api.sock,vsock,vsock_*,fs-*.sock} rw,
   owner /run/user/*/ownenv-ch/*/api.sock.lock rwk,
 
   # Read-only NoCloud bootstrap seed disk (`k` for CH's shared read lock).

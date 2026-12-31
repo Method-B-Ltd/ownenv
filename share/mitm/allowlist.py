@@ -117,6 +117,9 @@ def _fail_closed(hook):
 
 
 class Allowlist:
+    MAX_LOG_BYTES = 4 * 1024 * 1024
+    MAX_LOG_LINE_CHARS = 1024
+
     def __init__(self) -> None:
         self.patterns: list[str] = []
         self.services: dict[str, str] = {}
@@ -124,6 +127,9 @@ class Allowlist:
         self._passthrough_conns: set[str] = set()
         self.passthrough: set[str] = set()
         self.log_path: str | None = None
+        self._log_bytes = 0
+        self._load_line: str | None = None
+        self._rotation_denied = False
         self.allow_path: str | None = None
         self.stamp: tuple[int, int] | None = None
         self.cache_addr: tuple[str, int] | None = None
@@ -143,6 +149,11 @@ class Allowlist:
         self.cache_addr = _hostport(os.environ.get("OWNENV_CACHE") or "")
         self.upstream = _hostport(os.environ.get("OWNENV_UPSTREAM") or "")
         self.log_path = os.environ.get("OWNENV_LOG")
+        if self.log_path:
+            try:
+                self._log_bytes = os.path.getsize(self.log_path)
+            except OSError:
+                self._log_bytes = 0
         self.uid = os.getuid()
         self._refresh()
         self._record(
@@ -221,13 +232,47 @@ class Allowlist:
 
     def _record(self, verdict: str, host: str, detail: str = "") -> None:
         try:
-            line = _printable(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {verdict} {host} {detail}".rstrip())
+            ts = time.strftime("%Y-%m-%dT%H:%M:%S")
+            raw = f"{ts} {verdict} {host} {detail}".rstrip()
+            line = _printable(raw[:self.MAX_LOG_LINE_CHARS + 1])
+            if len(line) > self.MAX_LOG_LINE_CHARS:
+                line = line[:self.MAX_LOG_LINE_CHARS - 3] + "..."
+            if verdict == "LOAD":
+                self._load_line = line
             if self.log_path:
-                try:
-                    with open(self.log_path, "a", encoding="utf-8") as fh:
-                        fh.write(line + "\n")
-                except OSError:
-                    pass
+                payload = line + "\n"
+                nbytes = len(payload.encode("utf-8"))
+                rotated = False
+                if (
+                    not self._rotation_denied
+                    and self._log_bytes > 0
+                    and self._log_bytes + nbytes > self.MAX_LOG_BYTES
+                ):
+                    try:
+                        os.replace(self.log_path, f"{self.log_path}.1")
+                        self._log_bytes = 0
+                        rotated = True
+                    except PermissionError:
+                        # Older append-only AppArmor profile: stop retrying rotation.
+                        self._rotation_denied = True
+                    except OSError:
+                        pass
+                if rotated:
+                    header = (self._load_line + "\n") if self._load_line and verdict != "LOAD" else ""
+                    fresh = header + payload
+                    try:
+                        with open(self.log_path, "w", encoding="utf-8") as fh:
+                            fh.write(fresh)
+                        self._log_bytes = len(fresh.encode("utf-8"))
+                    except OSError:
+                        pass
+                else:
+                    try:
+                        with open(self.log_path, "a", encoding="utf-8") as fh:
+                            fh.write(payload)
+                        self._log_bytes += nbytes
+                    except OSError:
+                        pass
             log_fn = ctx.log.info if verdict in ("ALLOW", "PASS", "INTERCEPT", "LOAD") else ctx.log.warn
             log_fn(f"ownenv: {line}")
         except Exception:  # noqa: BLE001
